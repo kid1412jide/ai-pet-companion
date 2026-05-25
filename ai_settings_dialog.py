@@ -236,14 +236,17 @@ class AISettingsDialog:
         self._testing = True
         self.btn_test.configure(state="disabled") if ctk else self.btn_test.config(state="disabled")
 
+        # 在主线程读取控件值（tkinter 控件不能跨线程访问）
+        provider_key = self._current_provider_key()
+        field_values = {key: self._get_field(key) for key in self.fields}
+
         def do_test():
             try:
-                provider_key = self._current_provider_key()
                 # 临时构建配置测试
                 test_config = AppConfig()
                 test_config._data["provider"] = provider_key
-                for key in self.fields:
-                    test_config._data.setdefault(provider_key, {})[key] = self._get_field(key)
+                for key, val in field_values.items():
+                    test_config._data.setdefault(provider_key, {})[key] = val
                 prov = create_provider(test_config)
                 ok = prov.is_available()
                 msg = "连接成功!" if ok else "连接失败"

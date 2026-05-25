@@ -111,11 +111,12 @@ class PetState:
 
     @classmethod
     def from_dict(cls, data):
-        pet = cls(data["name"])
-        pet.mood = data["mood"]
-        pet.hunger = data["hunger"]
-        pet.affection = data["affection"]
-        pet.energy = data["energy"]
-        pet.level = data["level"]
-        pet.created_at = data["created_at"]
+        defaults = cls()
+        pet = cls(data.get("name", defaults.name))
+        pet.mood = data.get("mood", defaults.mood)
+        pet.hunger = data.get("hunger", defaults.hunger)
+        pet.affection = data.get("affection", defaults.affection)
+        pet.energy = data.get("energy", defaults.energy)
+        pet.level = data.get("level", defaults.level)
+        pet.created_at = data.get("created_at", defaults.created_at)
         return pet

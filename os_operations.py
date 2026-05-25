@@ -51,9 +51,13 @@ class OSOperations:
 
     @classmethod
     def delete_save(cls, filepath):
-        """删除指定存档"""
-        if os.path.exists(filepath):
-            os.remove(filepath)
+        """删除指定存档（仅限 SAVE_ROOT 目录内）"""
+        real_path = os.path.realpath(filepath)
+        real_root = os.path.realpath(cls.SAVE_ROOT)
+        if not real_path.startswith(real_root + os.sep):
+            raise ValueError(f"路径不在存档目录内: {filepath}")
+        if os.path.exists(real_path):
+            os.remove(real_path)
             return True
         return False
 

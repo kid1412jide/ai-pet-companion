@@ -119,6 +119,9 @@ class AIChat:
             return clean_reply, sentiment
 
         except Exception:
+            # 回滚刚才追加的用户消息，保持 history 轮替正确
+            if self.conversation_history and self.conversation_history[-1]["role"] == "user":
+                self.conversation_history.pop()
             return self.fallback_chat(user_input)
 
     def fallback_chat(self, user_input):

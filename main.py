@@ -519,6 +519,17 @@ class PetApp:
         # 延迟恢复 AI 状态标签，让用户看到耗时
         self.root.after(2000, self._check_ai_status)
 
+    def _update_thinking_ui(self):
+        """每秒更新思考计时标签"""
+        if not self._thinking:
+            return
+        elapsed = int((datetime.now() - self._think_start).total_seconds())
+        dots = "." * (elapsed % 4)
+        self.ai_label.configure(
+            text=f"思考中{dots}（{elapsed}秒）",
+            text_color="#FFD93D")
+        self.root.after(1000, self._update_thinking_ui)
+
     def _on_feed(self):
         self._pet_action(self.pet.feed())
 
@@ -602,7 +613,10 @@ class PetApp:
             else:
                 text = f"{name} 未连接"
                 color = "#FFD3B4"
-            self.root.after(0, lambda: self.ai_label.configure(text=f"AI: {text}", text_color=color))
+            def update():
+                if not self._thinking:  # 思考中不覆盖标签
+                    self.ai_label.configure(text=f"AI: {text}", text_color=color)
+            self.root.after(0, update)
             self._log(f"AI状态: {text}", "success" if ok else "warn")
         threading.Thread(target=check, daemon=True).start()
 
@@ -650,7 +664,7 @@ class PetApp:
             self._update_all_ui()
             self._log(f"存档已加载: {path}", "success")
 
-            chat_path = path.replace("pet_state.dat", "chat_history.txt")
+            chat_path = os.path.join(os.path.dirname(path), "chat_history.txt")
             try:
                 self.chat_history = FileManager.load_chat_history_txt(chat_path)
                 self.chat_display.configure(state="normal")
@@ -733,7 +747,7 @@ class PetApp:
     def _test_seek_tell(self):
         filepath = OSOperations.get_save_path("numbers.txt")
 
-        if not FileManager.modify_numbers_by_seek(filepath, 0, 0):
+        if not os.path.exists(filepath):
             FileManager.create_number_file(filepath, 10)
 
         with open(filepath, "r") as f:

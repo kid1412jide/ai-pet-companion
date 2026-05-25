@@ -94,10 +94,17 @@ class FileManager:
                 positions.append(f.tell())
                 f.readline()
 
-            # seek 到目标行位置并写入
+            # seek 到目标行位置
+            f.seek(positions[target_line_idx])
+            # 先读取后续行的内容（防止 write 覆盖它们）
+            remaining = f.read()
+
+            # 重新 seek 并写入新行 + 后续行
             f.seek(positions[target_line_idx])
             f.write(new_line)
             tell_pos = f.tell()
+            f.write(remaining)
+            f.truncate()  # 截断旧数据残留
 
         return old_line, new_line.rstrip("\n"), tell_pos
 
@@ -161,7 +168,11 @@ class FileManager:
                 positions.append(f.tell())
                 f.readline()
             f.seek(positions[index])
+            remaining = f.read()
+            f.seek(positions[index])
             f.write(new_line)
             tell_pos = f.tell()
+            f.write(remaining)
+            f.truncate()
 
         return old_value, str(new_value), tell_pos
