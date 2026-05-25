@@ -1,0 +1,903 @@
+"""AI 萌宠伴侣 — 主程序
+
+实验十二：融合 UI、文件操作、OS 扩展操作的 AI 使能应用
+"""
+
+import os, sys, io
+
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+if sys.stderr.encoding and sys.stderr.encoding.lower() != "utf-8":
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
+import tkinter as tk
+from tkinter import messagebox, simpledialog, filedialog
+from datetime import datetime
+import threading
+
+import customtkinter as ctk
+
+from pet_state import PetState
+from pet_canvas import PetCanvas
+from ai_chat import AIChat
+from config import AppConfig
+from ai_providers import create_provider
+from ai_settings_dialog import AISettingsDialog
+from file_manager import FileManager
+from os_operations import OSOperations
+
+
+# ============================================================
+#  配色方案
+# ============================================================
+class Theme:
+    BG_MAIN = "#F5F0E8"
+    BG_CARD = "#FFFFFF"
+    BG_CHAT = "#FFFAF5"
+    BG_INPUT = "#FFFFFF"
+    BG_LOG = "#F0EDE8"
+
+    ACCENT = "#FF8C42"
+    ACCENT_HOVER = "#FF7020"
+    ACCENT_LIGHT = "#FFE8D6"
+
+    BTN_FEED = "#FFD93D"
+    BTN_FEED_HOVER = "#FFC800"
+    BTN_PLAY = "#FF6B6B"
+    BTN_PLAY_HOVER = "#EE5A5A"
+    BTN_REST = "#6BCB77"
+    BTN_REST_HOVER = "#5AB868"
+    BTN_SEND = "#FF8C42"
+    BTN_SEND_HOVER = "#FF7020"
+
+    TEXT_DARK = "#2C3E50"
+    TEXT_MID = "#7F8C8D"
+    TEXT_LIGHT = "#BDC3C7"
+    TEXT_OWNER = "#2980B9"
+    TEXT_PET = "#E67E22"
+    TEXT_SYSTEM = "#95A5A6"
+    TEXT_TIME = "#BDC3C7"
+
+    MOOD_COLOR = "#FF6B6B"
+    HUNGER_COLOR = "#FECA57"
+    ENERGY_COLOR = "#48DBFB"
+    AFFECTION_COLOR = "#FF9FF3"
+
+    BORDER = "#E0D8CC"
+    BORDER_LIGHT = "#EDE7DD"
+
+    FONT_TITLE = ("微软雅黑", 16, "bold")
+    FONT_SUBTITLE = ("微软雅黑", 12, "bold")
+    FONT_BODY = ("微软雅黑", 11)
+    FONT_SMALL = ("微软雅黑", 10)
+    FONT_TINY = ("微软雅黑", 9)
+    FONT_CHAT = ("微软雅黑", 11)
+    FONT_CHAT_BOLD = ("微软雅黑", 11, "bold")
+    FONT_MONO = ("Consolas", 10)
+    FONT_BUTTON = ("微软雅黑", 11, "bold")
+
+
+# ============================================================
+#  自定义带文字的进度条
+# ============================================================
+class CTkProgressWithLabel(ctk.CTkFrame):
+    def __init__(self, parent, color="#FF6B6B", width=170, height=18, **kw):
+        super().__init__(parent, fg_color="transparent", **kw)
+        self._bar = ctk.CTkProgressBar(
+            self, width=width, height=height, corner_radius=6,
+            progress_color=color, fg_color="#E8E2DA",
+        )
+        self._bar.pack(fill=tk.X)
+        self._bar.set(0.5)
+        self._label = ctk.CTkLabel(
+            self._bar, text="50%", font=("微软雅黑", 8, "bold"),
+            text_color="white",
+        )
+        self._label.place(relx=0.5, rely=0.5, anchor="center")
+
+    def set_value(self, val):
+        v = max(0, min(100, val))
+        self._bar.set(v / 100)
+        self._label.configure(
+            text=f"{v}%",
+            text_color="white" if v > 20 else Theme.TEXT_MID,
+        )
+
+
+# ============================================================
+#  主应用
+# ============================================================
+class PetApp:
+    TITLE = "AI 萌宠伴侣"
+    WIN_W = 1000
+    WIN_H = 720
+
+    def __init__(self):
+        ctk.set_appearance_mode("light")
+        ctk.set_default_color_theme("blue")
+
+        self.root = ctk.CTk()
+        self.root.title(self.TITLE)
+        self.root.geometry(f"{self.WIN_W}x{self.WIN_H}")
+        self.root.resizable(False, False)
+
+        try:
+            self.root.iconbitmap(default="")
+        except Exception:
+            pass
+
+        # 配置 & AI
+        self.app_config = AppConfig()
+        self.provider = create_provider(self.app_config)
+        self.ai = AIChat(provider=self.provider)
+
+        # 模块
+        self.pet = PetState()
+        self.chat_history = []
+        self._thinking = False
+        self._think_start = 0
+
+        # UI
+        self._build_menu()
+        self._build_ui()
+
+        self.pet_canvas.set_pet_name(self.pet.name)
+        self.pet_canvas.draw()
+        self.pet_canvas.start_animations()
+
+        self._update_all_ui()
+        self._decay_timer()
+        self._check_ai_status()
+
+        OSOperations.create_save_dir()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ==========================================================
+    #  菜单栏
+    # ==========================================================
+
+    def _build_menu(self):
+        menubar = tk.Menu(self.root, font=Theme.FONT_SMALL)
+        self.root.config(menu=menubar)
+
+        file_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
+        menubar.add_cascade(label=" 文件 ", menu=file_menu)
+        file_menu.add_command(label="保存存档        Ctrl+S", command=self._save_game)
+        file_menu.add_command(label="加载存档        Ctrl+O", command=self._load_game)
+        file_menu.add_separator()
+        file_menu.add_command(label="导出对话记录（文本）", command=self._export_txt)
+        file_menu.add_command(label="导出宠物状态（二进制）", command=self._export_bin)
+        file_menu.add_separator()
+        file_menu.add_command(label="退出", command=self._on_close)
+
+        ai_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
+        menubar.add_cascade(label=" AI ", menu=ai_menu)
+        ai_menu.add_command(label="AI 模型设置", command=self._open_ai_settings)
+
+        exp_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
+        menubar.add_cascade(label=" 实验功能 ", menu=exp_menu)
+        exp_menu.add_command(label="混合数据读写测试（int/float/bool/str）", command=self._test_mixed_data)
+        exp_menu.add_command(label="创建含10个整数的数字文件", command=self._test_number_file)
+        exp_menu.add_command(label="seek/tell 修改第3、6个数字", command=self._test_seek_tell)
+        exp_menu.add_separator()
+        exp_menu.add_command(label="查看存档目录信息", command=self._show_save_info)
+
+        pet_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
+        menubar.add_cascade(label=" 宠物 ", menu=pet_menu)
+        pet_menu.add_command(label="重命名宠物", command=self._rename_pet)
+        pet_menu.add_command(label="重置状态", command=self._reset_pet)
+
+        help_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
+        menubar.add_cascade(label=" 帮助 ", menu=help_menu)
+        help_menu.add_command(label="使用说明", command=self._show_help)
+        help_menu.add_command(label="关于", command=self._show_about)
+
+        self.root.bind("<Control-s>", lambda e: self._save_game())
+        self.root.bind("<Control-o>", lambda e: self._load_game())
+
+    # ==========================================================
+    #  主界面布局
+    # ==========================================================
+
+    def _build_ui(self):
+        self._build_header()
+
+        body = ctk.CTkFrame(self.root, fg_color=Theme.BG_MAIN, corner_radius=0)
+        body.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 8))
+
+        # 左侧
+        left_wrap = ctk.CTkFrame(body, width=340, fg_color=Theme.BG_MAIN, corner_radius=0)
+        left_wrap.pack(side=tk.LEFT, fill=tk.Y)
+        left_wrap.pack_propagate(False)
+        self._build_left_panel(left_wrap)
+
+        ctk.CTkFrame(body, width=12, fg_color=Theme.BG_MAIN, corner_radius=0).pack(
+            side=tk.LEFT, fill=tk.Y)
+
+        # 右侧
+        right_wrap = ctk.CTkFrame(body, fg_color=Theme.BG_MAIN, corner_radius=0)
+        right_wrap.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._build_right_panel(right_wrap)
+
+        self._build_status_bar()
+
+    def _build_header(self):
+        hdr = ctk.CTkFrame(self.root, height=52, corner_radius=0,
+                           fg_color=Theme.ACCENT)
+        hdr.pack(fill=tk.X)
+        hdr.pack_propagate(False)
+
+        ctk.CTkLabel(hdr, text="  AI 萌宠伴侣",
+                     font=("微软雅黑", 17, "bold"),
+                     text_color="white").pack(side=tk.LEFT, padx=(14, 0))
+
+        ctk.CTkLabel(hdr, text="你的智能电子宠物伙伴",
+                     font=("微软雅黑", 11),
+                     text_color="#FFE0C0").pack(side=tk.LEFT, padx=14)
+
+        self.ai_label = ctk.CTkLabel(hdr, text="AI: 检测中...",
+                                     font=("微软雅黑", 13, "bold"),
+                                     text_color="white")
+        self.ai_label.pack(side=tk.RIGHT, padx=16)
+
+    # ==========================================================
+    #  左侧面板
+    # ==========================================================
+
+    def _build_left_panel(self, parent):
+        card = ctk.CTkFrame(parent, corner_radius=14,
+                            fg_color=Theme.BG_CARD,
+                            border_width=1, border_color=Theme.BORDER)
+        card.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+
+        self.name_label = ctk.CTkLabel(card, text=self.pet.name,
+                                       font=Theme.FONT_TITLE,
+                                       text_color=Theme.ACCENT)
+        self.name_label.pack(pady=(14, 2))
+
+        self.level_label = ctk.CTkLabel(card, text="Lv.1",
+                                        font=Theme.FONT_SUBTITLE,
+                                        text_color="#8E7CC3")
+        self.level_label.pack()
+
+        self.pet_canvas = PetCanvas(card)
+        self.pet_canvas.pack(pady=6)
+
+        self.mood_text_label = ctk.CTkLabel(card, text="心情: 开心 (^_^)",
+                                            font=Theme.FONT_BODY,
+                                            text_color=Theme.TEXT_DARK)
+        self.mood_text_label.pack(pady=(2, 8))
+
+        # 分割线
+        ctk.CTkFrame(card, height=1, fg_color=Theme.BORDER_LIGHT,
+                     corner_radius=0).pack(fill=tk.X, padx=16, pady=2)
+
+        # 状态条
+        status_frame = ctk.CTkFrame(card, fg_color="transparent")
+        status_frame.pack(fill=tk.X, padx=16, pady=6)
+
+        ctk.CTkLabel(status_frame, text="宠物状态",
+                     font=Theme.FONT_SMALL,
+                     text_color=Theme.TEXT_MID).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+
+        self.progress_bars = {}
+        bar_cfg = [
+            ("心情", "mood", Theme.MOOD_COLOR),
+            ("饥饿", "hunger", Theme.HUNGER_COLOR),
+            ("精力", "energy", Theme.ENERGY_COLOR),
+            ("好感", "affection", Theme.AFFECTION_COLOR),
+        ]
+        for i, (label, key, color) in enumerate(bar_cfg):
+            ctk.CTkLabel(status_frame, text=label,
+                         font=Theme.FONT_TINY,
+                         text_color=Theme.TEXT_MID, width=36,
+                         anchor="w").grid(row=i + 1, column=0, sticky="w", pady=2)
+            bar = CTkProgressWithLabel(status_frame, color=color, width=180, height=16)
+            bar.grid(row=i + 1, column=1, padx=(6, 0), pady=2)
+            self.progress_bars[key] = bar
+
+        # 分割线
+        ctk.CTkFrame(card, height=1, fg_color=Theme.BORDER_LIGHT,
+                     corner_radius=0).pack(fill=tk.X, padx=16, pady=4)
+
+        # 操作按钮
+        btn_frame = ctk.CTkFrame(card, fg_color="transparent")
+        btn_frame.pack(fill=tk.X, padx=16, pady=(4, 16))
+        btn_frame.columnconfigure((0, 1, 2), weight=1)
+
+        self.btn_feed = ctk.CTkButton(
+            btn_frame, text="喂食", font=Theme.FONT_BUTTON,
+            width=88, height=36, corner_radius=10,
+            fg_color=Theme.BTN_FEED, hover_color=Theme.BTN_FEED_HOVER,
+            text_color=Theme.TEXT_DARK, command=self._on_feed)
+        self.btn_feed.grid(row=0, column=0, padx=5, pady=4)
+
+        self.btn_play = ctk.CTkButton(
+            btn_frame, text="玩耍", font=Theme.FONT_BUTTON,
+            width=88, height=36, corner_radius=10,
+            fg_color=Theme.BTN_PLAY, hover_color=Theme.BTN_PLAY_HOVER,
+            text_color="white", command=self._on_play)
+        self.btn_play.grid(row=0, column=1, padx=5, pady=4)
+
+        self.btn_rest = ctk.CTkButton(
+            btn_frame, text="休息", font=Theme.FONT_BUTTON,
+            width=88, height=36, corner_radius=10,
+            fg_color=Theme.BTN_REST, hover_color=Theme.BTN_REST_HOVER,
+            text_color="white", command=self._on_rest)
+        self.btn_rest.grid(row=0, column=2, padx=5, pady=4)
+
+    # ==========================================================
+    #  右侧面板
+    # ==========================================================
+
+    def _build_right_panel(self, parent):
+        # 对话卡片
+        chat_card = ctk.CTkFrame(parent, corner_radius=14,
+                                 fg_color=Theme.BG_CARD,
+                                 border_width=1, border_color=Theme.BORDER)
+        chat_card.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+
+        # 对话区标题
+        chat_header = ctk.CTkFrame(chat_card, fg_color="transparent")
+        chat_header.pack(fill=tk.X, padx=14, pady=(10, 0))
+        ctk.CTkLabel(chat_header, text="与宠物对话",
+                     font=Theme.FONT_SUBTITLE,
+                     text_color=Theme.TEXT_DARK).pack(side=tk.LEFT)
+        ctk.CTkLabel(chat_header, text="输入消息，按 Enter 发送",
+                     font=Theme.FONT_TINY,
+                     text_color=Theme.TEXT_LIGHT).pack(side=tk.RIGHT)
+
+        ctk.CTkFrame(chat_card, height=1, fg_color=Theme.BORDER_LIGHT,
+                     corner_radius=0).pack(fill=tk.X, padx=14, pady=4)
+
+        # 聊天显示区
+        chat_area = ctk.CTkFrame(chat_card, fg_color=Theme.BG_CHAT, corner_radius=10)
+        chat_area.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 4))
+
+        self.chat_display = ctk.CTkTextbox(
+            chat_area, font=Theme.FONT_CHAT,
+            fg_color=Theme.BG_CHAT, text_color=Theme.TEXT_DARK,
+            corner_radius=0, wrap="word",
+        )
+        self.chat_display.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
+        self.chat_display.configure(state="disabled")
+
+        # 聊天标签样式（CTkTextbox 底层仍是 tkinter Text，tag_configure 可用）
+        self.chat_display._textbox.tag_configure(
+            "owner_name", foreground=Theme.TEXT_OWNER, font=Theme.FONT_CHAT_BOLD)
+        self.chat_display._textbox.tag_configure(
+            "pet_name", foreground=Theme.TEXT_PET, font=Theme.FONT_CHAT_BOLD)
+        self.chat_display._textbox.tag_configure(
+            "system_text", foreground=Theme.TEXT_SYSTEM,
+            font=("微软雅黑", 10, "italic"))
+        self.chat_display._textbox.tag_configure(
+            "time_tag", foreground=Theme.TEXT_TIME, font=Theme.FONT_TINY)
+        self.chat_display._textbox.tag_configure(
+            "msg_text", foreground=Theme.TEXT_DARK, font=Theme.FONT_CHAT)
+        self.chat_display._textbox.tag_configure(
+            "owner_bubble", background="#EBF5FB",
+            lmargin1=20, lmargin2=20, rmargin=60, spacing1=2, spacing3=6)
+        self.chat_display._textbox.tag_configure(
+            "pet_bubble", background="#FFF3E6",
+            lmargin1=60, lmargin2=60, rmargin=20, spacing1=2, spacing3=6)
+        self.chat_display._textbox.tag_configure(
+            "system_bubble", background="#F0F0F0",
+            justify="center", spacing1=4, spacing3=4,
+            font=("微软雅黑", 10, "italic"), foreground=Theme.TEXT_SYSTEM)
+
+        # 输入区
+        input_bar = ctk.CTkFrame(chat_card, fg_color="transparent")
+        input_bar.pack(fill=tk.X, padx=14, pady=(0, 12))
+
+        self.input_entry = ctk.CTkEntry(
+            input_bar, font=("微软雅黑", 12),
+            placeholder_text="输入消息和小萌聊天...",
+            placeholder_text_color=Theme.TEXT_LIGHT,
+            height=38, corner_radius=10,
+            border_width=1, border_color=Theme.BORDER,
+            fg_color=Theme.BG_INPUT, text_color=Theme.TEXT_DARK,
+        )
+        self.input_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self.input_entry.bind("<Return>", lambda e: self._on_send())
+
+        self.btn_send = ctk.CTkButton(
+            input_bar, text="发送", font=Theme.FONT_BUTTON,
+            width=80, height=38, corner_radius=10,
+            fg_color=Theme.BTN_SEND, hover_color=Theme.BTN_SEND_HOVER,
+            text_color="white", command=self._on_send)
+        self.btn_send.pack(side=tk.RIGHT)
+
+        # 日志卡片
+        log_card = ctk.CTkFrame(parent, height=140, corner_radius=14,
+                                fg_color=Theme.BG_CARD,
+                                border_width=1, border_color=Theme.BORDER)
+        log_card.pack(fill=tk.X, pady=(0, 0))
+        log_card.pack_propagate(False)
+
+        log_header = ctk.CTkFrame(log_card, fg_color="transparent")
+        log_header.pack(fill=tk.X, padx=14, pady=(8, 0))
+        ctk.CTkLabel(log_header, text="系统日志",
+                     font=Theme.FONT_SMALL,
+                     text_color=Theme.TEXT_MID).pack(side=tk.LEFT)
+
+        self.log_display = ctk.CTkTextbox(
+            log_card, font=Theme.FONT_MONO,
+            fg_color=Theme.BG_LOG, text_color=Theme.TEXT_DARK,
+            height=80, corner_radius=8, wrap="word",
+        )
+        self.log_display.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 10))
+        self.log_display.configure(state="disabled")
+        self.log_display._textbox.tag_configure("info", foreground="#3498DB")
+        self.log_display._textbox.tag_configure("warn", foreground="#F39C12")
+        self.log_display._textbox.tag_configure("success", foreground="#27AE60")
+
+    # ==========================================================
+    #  状态栏
+    # ==========================================================
+
+    def _build_status_bar(self):
+        bar = ctk.CTkFrame(self.root, height=28, corner_radius=0,
+                           fg_color="#E8E2D8")
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        bar.pack_propagate(False)
+
+        self.status_label = ctk.CTkLabel(
+            bar, text="就绪", font=Theme.FONT_TINY,
+            text_color=Theme.TEXT_MID, anchor="w")
+        self.status_label.pack(side=tk.LEFT, padx=14)
+
+        self.time_label = ctk.CTkLabel(
+            bar, text="", font=Theme.FONT_TINY,
+            text_color=Theme.TEXT_LIGHT, anchor="e")
+        self.time_label.pack(side=tk.RIGHT, padx=14)
+        self._update_clock()
+
+    def _update_clock(self):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.time_label.configure(text=now)
+        self.root.after(1000, self._update_clock)
+
+    # ==========================================================
+    #  核心交互
+    # ==========================================================
+
+    def _on_send(self):
+        text = self.input_entry.get().strip()
+        if not text:
+            return
+
+        self.input_entry.delete(0, tk.END)
+        now = datetime.now().strftime("%H:%M:%S")
+
+        self._append_chat_bubble(now, "主人", text, "owner")
+        self.chat_history.append((now, "主人", text))
+
+        self.btn_send.configure(text="发送中", state="disabled")
+        self.input_entry.configure(state="disabled")
+
+        # 启动思考计时器
+        self._thinking = True
+        self._think_start = datetime.now()
+        self._update_thinking_ui()
+
+        threading.Thread(target=self._ai_reply, args=(text,), daemon=True).start()
+
+    def _ai_reply(self, text):
+        try:
+            reply, sentiment = self.ai.chat(text, pet_state=self.pet)
+        except Exception:
+            reply, sentiment = self.ai.fallback_chat(text)
+        self.root.after(0, self._handle_ai_response, reply, sentiment)
+
+    def _handle_ai_response(self, reply, sentiment):
+        # 停止思考计时，显示总耗时
+        elapsed = 0
+        if self._thinking:
+            elapsed = int((datetime.now() - self._think_start).total_seconds())
+        self._thinking = False
+
+        now = datetime.now().strftime("%H:%M:%S")
+        self._append_chat_bubble(now, self.pet.name, reply, "pet")
+        self.chat_history.append((now, self.pet.name, reply))
+
+        self.pet.chat_effect(sentiment)
+        self._update_all_ui()
+
+        if sentiment in ("开心", "兴奋"):
+            self.pet_canvas.play_bounce()
+            self.pet_canvas.spawn_stars()
+
+        self._log(f"AI回复情绪: {sentiment}（耗时 {elapsed}秒）", "info")
+
+        self.btn_send.configure(text="发送", state="normal")
+        self.input_entry.configure(state="normal")
+        self.input_entry.focus()
+
+        # 延迟恢复 AI 状态标签，让用户看到耗时
+        self.root.after(2000, self._check_ai_status)
+
+    def _on_feed(self):
+        self._pet_action(self.pet.feed())
+
+    def _on_play(self):
+        msg = self.pet.play()
+        self._pet_action(msg)
+        if "太累了" not in msg:
+            self.pet_canvas.play_bounce()
+
+    def _on_rest(self):
+        self._pet_action(self.pet.rest())
+
+    def _pet_action(self, msg):
+        now = datetime.now().strftime("%H:%M:%S")
+        self._append_chat_bubble(now, "系统", msg, "system")
+        self._update_all_ui()
+        self._log(msg, "success")
+
+    # ==========================================================
+    #  聊天气泡渲染
+    # ==========================================================
+
+    def _append_chat_bubble(self, time_str, role, content, style):
+        tb = self.chat_display._textbox
+        self.chat_display.configure(state="normal")
+
+        if style == "owner":
+            tb.insert(tk.END, f"[{time_str}] ", "time_tag")
+            tb.insert(tk.END, f"主人\n", "owner_name")
+            tb.insert(tk.END, f"  {content}\n\n", "owner_bubble")
+        elif style == "pet":
+            tb.insert(tk.END, f"[{time_str}] ", "time_tag")
+            tb.insert(tk.END, f"{self.pet.name}\n", "pet_name")
+            tb.insert(tk.END, f"  {content}\n\n", "pet_bubble")
+        elif style == "system":
+            tb.insert(tk.END, f"—— {content} ——\n\n", "system_bubble")
+
+        tb.see(tk.END)
+        self.chat_display.configure(state="disabled")
+
+    def _log(self, msg, tag="info"):
+        now = datetime.now().strftime("%H:%M:%S")
+        tb = self.log_display._textbox
+        self.log_display.configure(state="normal")
+        tb.insert(tk.END, f"[{now}] {msg}\n", tag)
+        tb.see(tk.END)
+        self.log_display.configure(state="disabled")
+
+    # ==========================================================
+    #  UI 状态更新
+    # ==========================================================
+
+    def _update_all_ui(self):
+        self.progress_bars["mood"].set_value(self.pet.mood)
+        self.progress_bars["hunger"].set_value(self.pet.hunger)
+        self.progress_bars["energy"].set_value(self.pet.energy)
+        self.progress_bars["affection"].set_value(min(100, self.pet.affection // 10))
+
+        self.mood_text_label.configure(
+            text=f"心情: {self.pet.get_mood_text()} {self.pet.get_mood_emoji()}")
+        self.level_label.configure(text=f"Lv.{self.pet.level}")
+        self.pet_canvas.set_expression(self.pet.mood, self.pet.level)
+
+        self.status_label.configure(
+            text=f"  {self.pet.name} | Lv.{self.pet.level} | "
+                 f"心情 {self.pet.mood} | 饥饿 {self.pet.hunger} | "
+                 f"精力 {self.pet.energy} | 好感 {self.pet.affection}")
+
+    def _decay_timer(self):
+        self.pet.decay()
+        self._update_all_ui()
+        self.root.after(60000, self._decay_timer)
+
+    def _check_ai_status(self):
+        def check():
+            ok = self.ai.is_available()
+            name = self.ai.get_display_name()
+            if ok:
+                text = f"{name} 已连接"
+                color = "#A8E6CF"
+            else:
+                text = f"{name} 未连接"
+                color = "#FFD3B4"
+            self.root.after(0, lambda: self.ai_label.configure(text=f"AI: {text}", text_color=color))
+            self._log(f"AI状态: {text}", "success" if ok else "warn")
+        threading.Thread(target=check, daemon=True).start()
+
+    # ==========================================================
+    #  AI 设置
+    # ==========================================================
+
+    def _open_ai_settings(self):
+        def on_save():
+            self.app_config.load()
+            new_provider = create_provider(self.app_config)
+            self.ai.set_provider(new_provider)
+            self.provider = new_provider
+            self._check_ai_status()
+        AISettingsDialog(self.root, self.app_config, on_save=on_save)
+
+    # ==========================================================
+    #  存档操作
+    # ==========================================================
+
+    def _save_game(self):
+        try:
+            state_path = OSOperations.get_save_path("pet_state.dat")
+            chat_path = OSOperations.get_save_path("chat_history.txt")
+            FileManager.save_pet_state_bin(self.pet, state_path)
+            FileManager.save_chat_history_txt(self.chat_history, chat_path)
+            self._log(f"存档已保存: {state_path}", "success")
+            messagebox.showinfo("保存成功", f"存档已保存到:\n{state_path}\n{chat_path}")
+        except Exception as e:
+            self._log(f"保存失败: {e}", "warn")
+            messagebox.showerror("保存失败", str(e))
+
+    def _load_game(self):
+        path = filedialog.askopenfilename(
+            title="选择存档文件",
+            filetypes=[("存档文件", "*.dat"), ("所有文件", "*.*")],
+            initialdir=OSOperations.SAVE_ROOT,
+        )
+        if not path:
+            return
+        try:
+            self.pet = FileManager.load_pet_state_bin(path)
+            self.name_label.configure(text=self.pet.name)
+            self.pet_canvas.set_pet_name(self.pet.name)
+            self._update_all_ui()
+            self._log(f"存档已加载: {path}", "success")
+
+            chat_path = path.replace("pet_state.dat", "chat_history.txt")
+            try:
+                self.chat_history = FileManager.load_chat_history_txt(chat_path)
+                self.chat_display.configure(state="normal")
+                self.chat_display._textbox.delete("1.0", tk.END)
+                self.chat_display.configure(state="disabled")
+                for time_str, role, content in self.chat_history:
+                    style = "owner" if role == "主人" else "pet"
+                    self._append_chat_bubble(time_str, role, content, style)
+                self._log("对话历史已恢复", "info")
+            except FileNotFoundError:
+                pass
+        except Exception as e:
+            self._log(f"加载失败: {e}", "warn")
+            messagebox.showerror("加载失败", str(e))
+
+    def _export_txt(self):
+        path = filedialog.asksaveasfilename(
+            title="导出对话记录", defaultextension=".txt",
+            filetypes=[("文本文件", "*.txt")],
+        )
+        if path:
+            FileManager.save_chat_history_txt(self.chat_history, path)
+            self._log(f"对话已导出: {path}", "success")
+
+    def _export_bin(self):
+        path = filedialog.asksaveasfilename(
+            title="导出宠物状态", defaultextension=".dat",
+            filetypes=[("数据文件", "*.dat")],
+        )
+        if path:
+            FileManager.save_pet_state_bin(self.pet, path)
+            self._log(f"状态已导出: {path}", "success")
+
+    # ==========================================================
+    #  实验功能
+    # ==========================================================
+
+    def _test_mixed_data(self):
+        txt_path = OSOperations.get_save_path("mixed_data.txt")
+        bin_path = OSOperations.get_save_path("mixed_data.dat")
+
+        original = FileManager.save_mixed_data(txt_path, bin_path)
+        txt_lines, bin_data = FileManager.load_and_verify(txt_path, bin_path)
+
+        result = (
+            "=" * 50 + "\n"
+            "  混合数据读写测试\n"
+            "=" * 50 + "\n\n"
+            f"原始数据: {original}\n"
+            f"数据类型: {[type(x).__name__ for x in original]}\n\n"
+            "--- 文本文件读出 ---\n"
+        )
+        for line in txt_lines:
+            result += f"  {line}\n"
+        result += (
+            f"\n--- 二进制文件读出 ---\n"
+            f"  {bin_data}\n\n"
+            f"文本验证: {'通过' if [str(x) for x in original] == txt_lines else '失败'}\n"
+            f"二进制验证: {'通过' if bin_data == original else '失败'}\n"
+        )
+
+        self._log("混合数据读写测试完成", "success")
+        self._show_result_window("混合数据读写测试", result)
+
+    def _test_number_file(self):
+        filepath, numbers = OSOperations.create_number_file_for_experiment()
+        result = (
+            "=" * 50 + "\n"
+            "  创建数字文件\n"
+            "=" * 50 + "\n\n"
+            f"文件路径: {filepath}\n"
+            f"10个随机整数:\n"
+        )
+        for i, n in enumerate(numbers):
+            result += f"  第 {i + 1:2d} 个: {n}\n"
+
+        self._log(f"数字文件已创建: {filepath}", "success")
+        self._show_result_window("创建数字文件", result)
+
+    def _test_seek_tell(self):
+        filepath = OSOperations.get_save_path("numbers.txt")
+
+        if not FileManager.modify_numbers_by_seek(filepath, 0, 0):
+            FileManager.create_number_file(filepath, 10)
+
+        with open(filepath, "r") as f:
+            original_lines = [line.strip() for line in f.readlines()]
+
+        new_val_3 = simpledialog.askinteger(
+            "输入新值", f"当前第3个数字: {original_lines[2]}\n请输入新的第3个数字:",
+            parent=self.root, minvalue=-999, maxvalue=999)
+        if new_val_3 is None:
+            return
+
+        new_val_6 = simpledialog.askinteger(
+            "输入新值", f"当前第6个数字: {original_lines[5]}\n请输入新的第6个数字:",
+            parent=self.root, minvalue=-999, maxvalue=999)
+        if new_val_6 is None:
+            return
+
+        old3, new3, tell3 = FileManager.modify_numbers_by_seek(filepath, 2, new_val_3)
+        old6, new6, tell6 = FileManager.modify_numbers_by_seek(filepath, 5, new_val_6)
+
+        with open(filepath, "r") as f:
+            modified_lines = [line.strip() for line in f.readlines()]
+
+        result = (
+            "=" * 50 + "\n"
+            "  seek/tell 修改测试\n"
+            "=" * 50 + "\n\n"
+            f"文件路径: {filepath}\n\n"
+            f"修改前: {original_lines}\n\n"
+            f"第3个: {old3} -> {new3}  (tell={tell3})\n"
+            f"第6个: {old6} -> {new6}  (tell={tell6})\n\n"
+            f"修改后: {modified_lines}\n"
+        )
+
+        self._log("seek/tell 修改完成", "success")
+        self._show_result_window("seek/tell 修改测试", result)
+
+    def _show_save_info(self):
+        info = OSOperations.get_save_info()
+        files = OSOperations.list_save_files()
+
+        result = (
+            "=" * 50 + "\n"
+            "  存档目录信息\n"
+            "=" * 50 + "\n\n"
+            f"根目录: {info.get('root', 'N/A')}\n"
+            f"目录存在: {'是' if info.get('exists') else '否'}\n"
+            f"文件数量: {info.get('count', 0)}\n"
+            f"总大小: {info.get('total_size', 0)} 字节\n\n"
+        )
+
+        if files:
+            result += "文件列表:\n"
+            for name, size, path in files:
+                result += f"  {name}  ({size} bytes)\n"
+        else:
+            result += "(暂无存档文件)\n"
+
+        self._show_result_window("存档目录信息", result)
+
+    # ==========================================================
+    #  宠物管理
+    # ==========================================================
+
+    def _rename_pet(self):
+        name = simpledialog.askstring("重命名", "给宠物起个新名字:",
+                                      parent=self.root, initialvalue=self.pet.name)
+        if name and name.strip():
+            self.pet.name = name.strip()
+            self.name_label.configure(text=self.pet.name)
+            self.pet_canvas.set_pet_name(self.pet.name)
+            self.pet_canvas.draw()
+            self._log(f"宠物已更名为: {self.pet.name}", "info")
+
+    def _reset_pet(self):
+        if messagebox.askyesno("确认", "确定要重置宠物状态吗？"):
+            self.pet = PetState(self.pet.name)
+            self._update_all_ui()
+            self._log("宠物状态已重置", "warn")
+
+    # ==========================================================
+    #  辅助窗口
+    # ==========================================================
+
+    def _show_result_window(self, title, content):
+        win = ctk.CTkToplevel(self.root)
+        win.title(title)
+        win.geometry("540x440")
+        win.transient(self.root)
+
+        hdr = ctk.CTkFrame(win, height=40, corner_radius=0, fg_color=Theme.ACCENT)
+        hdr.pack(fill=tk.X)
+        hdr.pack_propagate(False)
+        ctk.CTkLabel(hdr, text=f"  {title}",
+                     font=Theme.FONT_SUBTITLE,
+                     text_color="white").pack(side=tk.LEFT, padx=10)
+
+        text_box = ctk.CTkTextbox(win, font=Theme.FONT_MONO,
+                                  fg_color="white", text_color=Theme.TEXT_DARK,
+                                  corner_radius=10)
+        text_box.pack(fill=tk.BOTH, expand=True, padx=14, pady=14)
+        text_box.insert("1.0", content)
+        text_box.configure(state="disabled")
+
+        ctk.CTkButton(win, text="关闭", font=Theme.FONT_BUTTON,
+                      width=90, height=34, corner_radius=10,
+                      fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER,
+                      text_color="white",
+                      command=win.destroy).pack(pady=(0, 14))
+
+    def _show_help(self):
+        messagebox.showinfo("使用说明",
+            "AI 萌宠伴侣 使用说明\n\n"
+            "1. 在输入框输入消息，按回车或点击[发送]与宠物对话\n"
+            "   AI 会根据宠物的实时状态（心情/饥饿/精力等）来回复\n"
+            "2. 点击[喂食/玩耍/休息]按钮与宠物互动\n"
+            "3. 菜单栏 > AI > AI 模型设置 可切换不同 AI 提供商\n"
+            "4. 菜单栏 > 实验功能 可运行实验要求的各项测试\n"
+            "5. 菜单栏 > 文件 可保存/加载存档\n"
+            "6. 宠物状态会每分钟自动衰减，记得常来看它！\n\n"
+            "快捷键:\n"
+            "  Ctrl+S  保存存档\n"
+            "  Ctrl+O  加载存档\n"
+            "  Enter   发送消息"
+        )
+
+    def _show_about(self):
+        messagebox.showinfo("关于",
+            "AI 萌宠伴侣 v3.0\n\n"
+            "融合 UI设计、文件操作、OS扩展操作\n\n"
+            "技术栈:\n"
+            "- Python + customtkinter 现代 UI\n"
+            "- 多 AI 提供商支持 (Ollama/OpenAI/Anthropic/Gemini)\n"
+            "- 增强版程序化宠物渲染\n"
+            "- 文件读写 (文本/二进制/seek/tell)\n"
+            "- OS 文件系统操作\n\n"
+            "AI 能感知宠物实时状态，给出符合实情的回复"
+        )
+
+    # ==========================================================
+    #  退出
+    # ==========================================================
+
+    def _on_close(self):
+        if self.chat_history:
+            if messagebox.askyesno("退出", "是否保存存档后再退出？"):
+                self._save_game()
+        self.pet_canvas.stop_animations()
+        self.root.destroy()
+
+    def run(self):
+        now = datetime.now().strftime("%H:%M:%S")
+        greeting = f"喵~主人好！我是{self.pet.name}，今天也要一起开心哦！"
+        self._append_chat_bubble(now, self.pet.name, greeting, "pet")
+        self.chat_history.append((now, self.pet.name, greeting))
+        self._log("AI 萌宠伴侣已启动", "success")
+        self._log(f"AI 提供商: {self.ai.get_display_name()}", "info")
+        self._log(f"存档目录: {OSOperations.SAVE_ROOT}", "info")
+        render_mode = "图片精灵" if self.pet_canvas._renderer._has_sprites else "程序化绘制"
+        self._log(f"宠物渲染: {render_mode}", "info")
+
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    app = PetApp()
+    app.run()

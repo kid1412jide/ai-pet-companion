@@ -1,0 +1,274 @@
+"""AI 设置对话框 — 多提供商配置界面"""
+
+import threading
+import tkinter as tk
+from tkinter import messagebox
+
+try:
+    import customtkinter as ctk
+except ImportError:
+    ctk = None
+
+from config import AppConfig, PROVIDER_NAMES
+from ai_providers import create_provider
+
+
+class AISettingsDialog:
+    """AI 提供商设置弹窗"""
+
+    PROVIDERS = ["ollama", "openai_compatible", "anthropic", "gemini"]
+    PROVIER_LABELS = [PROVIDER_NAMES[k] for k in PROVIDERS]
+
+    def __init__(self, parent, config: AppConfig, on_save=None):
+        self.config = config
+        self.on_save = on_save
+        self._testing = False
+
+        if ctk:
+            self._build_ctk(parent)
+        else:
+            self._build_tk(parent)
+
+        self._load_current_config()
+
+    def _build_ctk(self, parent):
+        self.win = ctk.CTkToplevel(parent)
+        self.win.title("AI 设置")
+        self.win.geometry("520x500")
+        self.win.resizable(False, False)
+        self.win.transient(parent)
+        self.win.grab_set()
+
+        # 标题
+        ctk.CTkLabel(self.win, text="AI 提供商设置",
+                     font=("微软雅黑", 18, "bold")).pack(pady=(16, 8))
+
+        # 提供商选择
+        prov_frame = ctk.CTkFrame(self.win, fg_color="transparent")
+        prov_frame.pack(fill=tk.X, padx=24, pady=(8, 4))
+        ctk.CTkLabel(prov_frame, text="选择提供商:", font=("微软雅黑", 12)).pack(anchor="w")
+        self.prov_var = tk.StringVar()
+        self.prov_combo = ctk.CTkComboBox(
+            prov_frame, values=self.PROVIER_LABELS,
+            variable=self.prov_var, command=self._on_provider_change,
+            font=("微软雅黑", 11), width=300,
+        )
+        self.prov_combo.pack(fill=tk.X, pady=(4, 0))
+
+        # 动态表单区域
+        self.form_frame = ctk.CTkFrame(self.win)
+        self.form_frame.pack(fill=tk.X, padx=24, pady=8)
+
+        self._build_form_fields()
+
+        # 测试连接
+        test_frame = ctk.CTkFrame(self.win, fg_color="transparent")
+        test_frame.pack(fill=tk.X, padx=24, pady=4)
+        self.btn_test = ctk.CTkButton(
+            test_frame, text="测试连接", font=("微软雅黑", 12),
+            command=self._test_connection, width=120,
+        )
+        self.btn_test.pack(side=tk.LEFT)
+        self.test_label = ctk.CTkLabel(test_frame, text="", font=("微软雅黑", 11))
+        self.test_label.pack(side=tk.LEFT, padx=12)
+
+        # 底部按钮
+        btn_frame = ctk.CTkFrame(self.win, fg_color="transparent")
+        btn_frame.pack(fill=tk.X, padx=24, pady=(16, 20))
+        ctk.CTkButton(btn_frame, text="保存", font=("微软雅黑", 13, "bold"),
+                      command=self._save, width=120, height=36).pack(side=tk.RIGHT, padx=(8, 0))
+        ctk.CTkButton(btn_frame, text="取消", font=("微软雅黑", 13),
+                      command=self.win.destroy, width=120, height=36,
+                      fg_color="#95A5A6", hover_color="#7F8C8D").pack(side=tk.RIGHT)
+
+    def _build_tk(self, parent):
+        self.win = tk.Toplevel(parent)
+        self.win.title("AI 设置")
+        self.win.geometry("520x500")
+        self.win.resizable(False, False)
+        self.win.transient(parent)
+        self.win.grab_set()
+        self.win.configure(bg="#FDF6EC")
+
+        tk.Label(self.win, text="AI 提供商设置",
+                 font=("微软雅黑", 18, "bold"), bg="#FDF6EC").pack(pady=(16, 8))
+
+        prov_frame = tk.Frame(self.win, bg="#FDF6EC")
+        prov_frame.pack(fill=tk.X, padx=24, pady=(8, 4))
+        tk.Label(prov_frame, text="选择提供商:", font=("微软雅黑", 12),
+                 bg="#FDF6EC").pack(anchor="w")
+        self.prov_var = tk.StringVar()
+        from tkinter import ttk
+        self.prov_combo = ttk.Combobox(
+            prov_frame, values=self.PROVIER_LABELS,
+            textvariable=self.prov_var, state="readonly", width=30,
+        )
+        self.prov_combo.pack(fill=tk.X, pady=(4, 0))
+        self.prov_combo.bind("<<ComboboxSelected>>", self._on_provider_change_tk)
+
+        self.form_frame = tk.Frame(self.win, bg="#FFFFFF", relief=tk.GROOVE, bd=1)
+        self.form_frame.pack(fill=tk.X, padx=24, pady=8)
+
+        self._build_form_fields_tk()
+
+        test_frame = tk.Frame(self.win, bg="#FDF6EC")
+        test_frame.pack(fill=tk.X, padx=24, pady=4)
+        tk.Button(test_frame, text="测试连接", font=("微软雅黑", 12),
+                  command=self._test_connection).pack(side=tk.LEFT)
+        self.test_label = tk.Label(test_frame, text="", font=("微软雅黑", 11), bg="#FDF6EC")
+        self.test_label.pack(side=tk.LEFT, padx=12)
+
+        btn_frame = tk.Frame(self.win, bg="#FDF6EC")
+        btn_frame.pack(fill=tk.X, padx=24, pady=(16, 20))
+        tk.Button(btn_frame, text="保存", font=("微软雅黑", 13, "bold"),
+                  command=self._save, width=10).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(btn_frame, text="取消", font=("微软雅黑", 13),
+                  command=self.win.destroy, width=10).pack(side=tk.RIGHT)
+
+    # ──── 表单字段构建 ────
+
+    def _build_form_fields(self):
+        """构建 customtkinter 表单字段"""
+        for w in self.form_frame.winfo_children():
+            w.destroy()
+
+        self.fields = {}
+        provider = self._current_provider_key()
+
+        if provider == "ollama":
+            self._add_field("base_url", "API 地址:", "http://localhost:11434")
+            self._add_field("model", "模型:", "")
+        elif provider == "openai_compatible":
+            self._add_field("base_url", "API 地址:", "https://api.openai.com/v1")
+            self._add_field("api_key", "API 密钥:", "", show="*")
+            self._add_field("model", "模型:", "")
+        elif provider == "anthropic":
+            self._add_field("api_key", "API 密钥:", "", show="*")
+            self._add_field("model", "模型:", "")
+        elif provider == "gemini":
+            self._add_field("api_key", "API 密钥:", "", show="*")
+            self._add_field("model", "模型:", "")
+
+    def _build_form_fields_tk(self):
+        """构建 tkinter 表单字段"""
+        for w in self.form_frame.winfo_children():
+            w.destroy()
+
+        self.fields = {}
+        provider = self._current_provider_key()
+
+        if provider == "ollama":
+            self._add_field_tk("base_url", "API 地址:", "http://localhost:11434")
+            self._add_field_tk("model", "模型:", "")
+        elif provider == "openai_compatible":
+            self._add_field_tk("base_url", "API 地址:", "https://api.openai.com/v1")
+            self._add_field_tk("api_key", "API 密钥:", "", show="*")
+            self._add_field_tk("model", "模型:", "")
+        elif provider == "anthropic":
+            self._add_field_tk("api_key", "API 密钥:", "", show="*")
+            self._add_field_tk("model", "模型:", "")
+        elif provider == "gemini":
+            self._add_field_tk("api_key", "API 密钥:", "", show="*")
+            self._add_field_tk("model", "模型:", "")
+
+    def _add_field(self, key, label, default, show=None):
+        row = ctk.CTkFrame(self.form_frame, fg_color="transparent")
+        row.pack(fill=tk.X, padx=12, pady=4)
+        ctk.CTkLabel(row, text=label, font=("微软雅黑", 11), width=80).pack(side=tk.LEFT)
+        entry = ctk.CTkEntry(row, font=("微软雅黑", 11), show=show or "")
+        entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+        if default:
+            entry.insert(0, default)
+        self.fields[key] = entry
+
+    def _add_field_tk(self, key, label, default, show=None):
+        row = tk.Frame(self.form_frame, bg="white")
+        row.pack(fill=tk.X, padx=12, pady=4)
+        tk.Label(row, text=label, font=("微软雅黑", 11), bg="white", width=10, anchor="w").pack(side=tk.LEFT)
+        entry = tk.Entry(row, font=("微软雅黑", 11), show=show or "")
+        entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+        if default:
+            entry.insert(0, default)
+        self.fields[key] = entry
+
+    # ──── 事件处理 ────
+
+    def _current_provider_key(self):
+        label = self.prov_var.get()
+        for k, v in PROVIDER_NAMES.items():
+            if v == label:
+                return k
+        return "ollama"
+
+    def _on_provider_change(self, value=None):
+        self._build_form_fields()
+        self._load_current_config()
+        self.test_label.configure(text="")
+
+    def _on_provider_change_tk(self, event=None):
+        self._build_form_fields_tk()
+        self._load_current_config()
+        self.test_label.config(text="")
+
+    def _load_current_config(self):
+        provider = self._current_provider_key()
+        pcfg = self.config.get_provider_config(provider)
+        for key, entry in self.fields.items():
+            val = pcfg.get(key, "")
+            if ctk and isinstance(entry, ctk.CTkEntry):
+                entry.delete(0, tk.END)
+                entry.insert(0, val)
+            else:
+                entry.delete(0, tk.END)
+                entry.insert(0, val)
+
+    def _get_field(self, key):
+        entry = self.fields.get(key)
+        if entry is None:
+            return ""
+        if ctk and isinstance(entry, ctk.CTkEntry):
+            return entry.get().strip()
+        return entry.get().strip()
+
+    def _test_connection(self):
+        if self._testing:
+            return
+        self._testing = True
+        self.btn_test.configure(state="disabled") if ctk else self.btn_test.config(state="disabled")
+
+        def do_test():
+            try:
+                provider_key = self._current_provider_key()
+                # 临时构建配置测试
+                test_config = AppConfig()
+                test_config._data["provider"] = provider_key
+                for key in self.fields:
+                    test_config._data.setdefault(provider_key, {})[key] = self._get_field(key)
+                prov = create_provider(test_config)
+                ok = prov.is_available()
+                msg = "连接成功!" if ok else "连接失败"
+                color = "#27AE60" if ok else "#E74C3C"
+            except Exception as e:
+                msg = f"错误: {e}"
+                color = "#E74C3C"
+            finally:
+                self._testing = False
+
+            def update_ui():
+                self.test_label.configure(text=msg, text_color=color) if ctk else self.test_label.config(text=msg, fg=color)
+                self.btn_test.configure(state="normal") if ctk else self.btn_test.config(state="normal")
+
+            self.win.after(0, update_ui)
+
+        threading.Thread(target=do_test, daemon=True).start()
+
+    def _save(self):
+        provider = self._current_provider_key()
+        self.config.provider = provider
+        for key in self.fields:
+            self.config._data.setdefault(provider, {})[key] = self._get_field(key)
+        self.config.save()
+        messagebox.showinfo("保存成功", "AI 设置已保存")
+        if self.on_save:
+            self.on_save()
+        self.win.destroy()
