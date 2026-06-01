@@ -79,6 +79,38 @@ class Theme:
 
 
 # ============================================================
+#  Tooltip 悬浮提示
+# ============================================================
+class Tooltip:
+    """鼠标悬浮时显示的简易提示框"""
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self._tip = None
+        widget.bind("<Enter>", self._show)
+        widget.bind("<Leave>", self._hide)
+
+    def _show(self, event=None):
+        if self._tip:
+            return
+        x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self._tip = tk.Toplevel(self.widget)
+        self._tip.wm_overrideredirect(True)
+        self._tip.wm_geometry(f"+{x - 80}+{y}")
+        label = tk.Label(
+            self._tip, text=self.text, font=("微软雅黑", 9),
+            bg="#2C3E50", fg="white", padx=8, pady=3,
+            relief="solid", borderwidth=0)
+        label.pack()
+
+    def _hide(self, event=None):
+        if self._tip:
+            self._tip.destroy()
+            self._tip = None
+
+
+# ============================================================
 #  自定义带文字的进度条
 # ============================================================
 class CTkProgressWithLabel(ctk.CTkFrame):
@@ -149,6 +181,7 @@ class PetApp:
         self._update_all_ui()
         self._decay_timer()
         self._check_ai_status()
+        self._auto_save_timer()
 
         OSOperations.create_save_dir()
 
@@ -314,6 +347,7 @@ class PetApp:
             fg_color=Theme.BTN_FEED, hover_color=Theme.BTN_FEED_HOVER,
             text_color=Theme.TEXT_DARK, command=self._on_feed)
         self.btn_feed.grid(row=0, column=0, padx=5, pady=4)
+        Tooltip(self.btn_feed, "降低饥饿值 +25，心情 +5，好感 +5")
 
         self.btn_play = ctk.CTkButton(
             btn_frame, text="玩耍", font=Theme.FONT_BUTTON,
@@ -321,6 +355,7 @@ class PetApp:
             fg_color=Theme.BTN_PLAY, hover_color=Theme.BTN_PLAY_HOVER,
             text_color="white", command=self._on_play)
         self.btn_play.grid(row=0, column=1, padx=5, pady=4)
+        Tooltip(self.btn_play, "心情 +15，精力 -20，好感 +10（精力不足时无法玩耍）")
 
         self.btn_rest = ctk.CTkButton(
             btn_frame, text="休息", font=Theme.FONT_BUTTON,
@@ -328,6 +363,7 @@ class PetApp:
             fg_color=Theme.BTN_REST, hover_color=Theme.BTN_REST_HOVER,
             text_color="white", command=self._on_rest)
         self.btn_rest.grid(row=0, column=2, padx=5, pady=4)
+        Tooltip(self.btn_rest, "精力 +35，心情 +5，好感 +3")
 
     # ==========================================================
     #  右侧面板
@@ -382,6 +418,10 @@ class PetApp:
             lmargin1=20, lmargin2=20, rmargin=60, spacing1=2, spacing3=6)
         self.chat_display._textbox.tag_configure(
             "pet_bubble", background="#FFF3E6",
+            lmargin1=60, lmargin2=60, rmargin=20, spacing1=2, spacing3=6)
+        self.chat_display._textbox.tag_configure(
+            "pet_typing", foreground="#B0A090",
+            font=("微软雅黑", 11, "italic"),
             lmargin1=60, lmargin2=60, rmargin=20, spacing1=2, spacing3=6)
         self.chat_display._textbox.tag_configure(
             "system_bubble", background="#F0F0F0",
@@ -478,7 +518,8 @@ class PetApp:
         self.btn_send.configure(text="发送中", state="disabled")
         self.input_entry.configure(state="disabled")
 
-        # 启动思考计时器
+        # 显示正在输入气泡 + 启动思考计时器
+        self._show_typing_bubble()
         self._thinking = True
         self._think_start = datetime.now()
         self._update_thinking_ui()
@@ -493,6 +534,7 @@ class PetApp:
         self.root.after(0, self._handle_ai_response, reply, sentiment)
 
     def _handle_ai_response(self, reply, sentiment):
+        self._remove_typing_bubble()
         # 停止思考计时，显示总耗时
         elapsed = 0
         if self._thinking:
@@ -529,6 +571,31 @@ class PetApp:
             text=f"思考中{dots}（{elapsed}秒）",
             text_color="#FFD93D")
         self.root.after(1000, self._update_thinking_ui)
+
+    def _show_typing_bubble(self):
+        """在聊天区显示正在输入的占位气泡"""
+        self._remove_typing_bubble()
+        tb = self.chat_display._textbox
+        self.chat_display.configure(state="normal")
+        now = datetime.now().strftime("%H:%M:%S")
+        tb.insert(tk.END, f"[{now}] ", "time_tag")
+        tb.insert(tk.END, f"{self.pet.name}\n", "pet_name")
+        tb.insert(tk.END, "  正在输入...\n\n", "pet_typing")
+        tb.see(tk.END)
+        self.chat_display.configure(state="disabled")
+
+    def _remove_typing_bubble(self):
+        """移除正在输入的占位气泡"""
+        tb = self.chat_display._textbox
+        self.chat_display.configure(state="normal")
+        content = tb.get("1.0", tk.END)
+        marker = "  正在输入...\n"
+        idx = content.find(marker)
+        if idx != None and idx >= 0:
+            # 回退两行：时间戳行 + 名字行
+            line_num = content[:idx].count("\n") + 1
+            tb.delete(f"{line_num - 1}.0", f"{line_num + 3}.0")
+        self.chat_display.configure(state="disabled")
 
     def _on_feed(self):
         self._pet_action(self.pet.feed())
@@ -636,6 +703,23 @@ class PetApp:
     # ==========================================================
     #  存档操作
     # ==========================================================
+
+    def _auto_save_timer(self):
+        """每5分钟自动静默存档"""
+        self._silent_save()
+        self.root.after(300000, self._auto_save_timer)
+
+    def _silent_save(self):
+        """静默存档（无弹窗，仅写文件）"""
+        if not self.chat_history:
+            return
+        try:
+            state_path = OSOperations.get_save_path("pet_state.dat")
+            chat_path = OSOperations.get_save_path("chat_history.txt")
+            FileManager.save_pet_state_bin(self.pet, state_path)
+            FileManager.save_chat_history_txt(self.chat_history, chat_path)
+        except Exception:
+            pass
 
     def _save_game(self):
         try:
