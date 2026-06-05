@@ -1,7 +1,6 @@
 """文件操作模块 — 文本/二进制读写 + seek/tell"""
 
 import pickle
-import os
 from datetime import datetime
 
 
@@ -64,15 +63,12 @@ class FileManager:
 
         # 找到数据行（跳过头部）
         data_lines = []
-        header_lines = []
         in_data = False
         for i, line in enumerate(lines):
             if line.strip().startswith("[") and "] " in line:
                 in_data = True
             if in_data:
                 data_lines.append(i)
-            else:
-                header_lines.append(i)
 
         if record_index < 0 or record_index >= len(data_lines):
             return None, None, -1
@@ -82,21 +78,22 @@ class FileManager:
 
         # 提取时间戳和角色，保持格式一致
         bracket_end = old_line.index("] ")
-        time_and_role = old_line[:bracket_end + 2]  # "[HH:MM:SS] 角色: "
+        colon_idx = old_line.index(": ", bracket_end + 2)
+        time_and_role = old_line[:colon_idx + 2]  # "[HH:MM:SS] 角色: "
         new_line = time_and_role + new_content + "\n"
-        lines[target_line_idx] = new_line
 
         # 用 seek/tell 方式重写文件
         with open(filepath, "r+", encoding="utf-8") as f:
             # 先用 tell 记录各行位置
             positions = []
-            for line in lines:
+            for _ in lines:
                 positions.append(f.tell())
                 f.readline()
 
             # seek 到目标行位置
             f.seek(positions[target_line_idx])
-            # 先读取后续行的内容（防止 write 覆盖它们）
+            # 跳过旧目标行，只保留后续内容，避免旧行被重复写回
+            f.readline()
             remaining = f.read()
 
             # 重新 seek 并写入新行 + 后续行
@@ -164,10 +161,11 @@ class FileManager:
 
         with open(filepath, "r+", encoding="utf-8") as f:
             positions = []
-            for line in lines:
+            for _ in lines:
                 positions.append(f.tell())
                 f.readline()
             f.seek(positions[index])
+            f.readline()
             remaining = f.read()
             f.seek(positions[index])
             f.write(new_line)

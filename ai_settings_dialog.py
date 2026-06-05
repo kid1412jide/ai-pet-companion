@@ -1,6 +1,7 @@
 """AI 设置对话框 — 多提供商配置界面"""
 
 import threading
+import queue
 import tkinter as tk
 from tkinter import messagebox
 
@@ -9,20 +10,21 @@ try:
 except ImportError:
     ctk = None
 
-from config import AppConfig, PROVIDER_NAMES
+from config import AppConfig, PROVIDER_NAMES, CLOUD_MODEL_PRESETS, CLOUD_PRESET_LABELS
 from ai_providers import create_provider
 
 
 class AISettingsDialog:
     """AI 提供商设置弹窗"""
 
-    PROVIDERS = ["ollama", "openai_compatible", "anthropic", "gemini"]
+    PROVIDERS = ["ollama", "openai_compatible", "anthropic", "gemini", "mimo"]
     PROVIER_LABELS = [PROVIDER_NAMES[k] for k in PROVIDERS]
 
     def __init__(self, parent, config: AppConfig, on_save=None):
         self.config = config
         self.on_save = on_save
         self._testing = False
+        self._ui_queue = queue.Queue()
 
         if ctk:
             self._build_ctk(parent)
@@ -30,11 +32,12 @@ class AISettingsDialog:
             self._build_tk(parent)
 
         self._load_current_config()
+        self._poll_ui_queue()
 
     def _build_ctk(self, parent):
         self.win = ctk.CTkToplevel(parent)
         self.win.title("AI 设置")
-        self.win.geometry("520x500")
+        self.win.geometry("560x540")
         self.win.resizable(False, False)
         self.win.transient(parent)
         self.win.grab_set()
@@ -54,6 +57,7 @@ class AISettingsDialog:
             font=("微软雅黑", 11), width=300,
         )
         self.prov_combo.pack(fill=tk.X, pady=(4, 0))
+        self.prov_var.set(PROVIDER_NAMES.get(self.config.provider, PROVIDER_NAMES["openai_compatible"]))
 
         # 动态表单区域
         self.form_frame = ctk.CTkFrame(self.win)
@@ -84,7 +88,7 @@ class AISettingsDialog:
     def _build_tk(self, parent):
         self.win = tk.Toplevel(parent)
         self.win.title("AI 设置")
-        self.win.geometry("520x500")
+        self.win.geometry("560x540")
         self.win.resizable(False, False)
         self.win.transient(parent)
         self.win.grab_set()
@@ -105,6 +109,7 @@ class AISettingsDialog:
         )
         self.prov_combo.pack(fill=tk.X, pady=(4, 0))
         self.prov_combo.bind("<<ComboboxSelected>>", self._on_provider_change_tk)
+        self.prov_var.set(PROVIDER_NAMES.get(self.config.provider, PROVIDER_NAMES["openai_compatible"]))
 
         self.form_frame = tk.Frame(self.win, bg="#FFFFFF", relief=tk.GROOVE, bd=1)
         self.form_frame.pack(fill=tk.X, padx=24, pady=8)
@@ -113,8 +118,9 @@ class AISettingsDialog:
 
         test_frame = tk.Frame(self.win, bg="#FDF6EC")
         test_frame.pack(fill=tk.X, padx=24, pady=4)
-        tk.Button(test_frame, text="测试连接", font=("微软雅黑", 12),
-                  command=self._test_connection).pack(side=tk.LEFT)
+        self.btn_test = tk.Button(test_frame, text="测试连接", font=("微软雅黑", 12),
+                                  command=self._test_connection)
+        self.btn_test.pack(side=tk.LEFT)
         self.test_label = tk.Label(test_frame, text="", font=("微软雅黑", 11), bg="#FDF6EC")
         self.test_label.pack(side=tk.LEFT, padx=12)
 
@@ -133,13 +139,15 @@ class AISettingsDialog:
             w.destroy()
 
         self.fields = {}
+        self.preset_var = None
         provider = self._current_provider_key()
 
         if provider == "ollama":
             self._add_field("base_url", "API 地址:", "http://localhost:11434")
             self._add_field("model", "模型:", "")
         elif provider == "openai_compatible":
-            self._add_field("base_url", "API 地址:", "https://api.openai.com/v1")
+            self._add_preset_selector()
+            self._add_field("base_url", "API 地址:", "https://api.siliconflow.com/v1")
             self._add_field("api_key", "API 密钥:", "", show="*")
             self._add_field("model", "模型:", "")
         elif provider == "anthropic":
@@ -148,6 +156,9 @@ class AISettingsDialog:
         elif provider == "gemini":
             self._add_field("api_key", "API 密钥:", "", show="*")
             self._add_field("model", "模型:", "")
+        elif provider == "mimo":
+            self._add_field("api_key", "API 密钥:", "", show="*")
+            self._add_field("model", "模型:", "mimo-v2-flash")
 
     def _build_form_fields_tk(self):
         """构建 tkinter 表单字段"""
@@ -155,13 +166,15 @@ class AISettingsDialog:
             w.destroy()
 
         self.fields = {}
+        self.preset_var = None
         provider = self._current_provider_key()
 
         if provider == "ollama":
             self._add_field_tk("base_url", "API 地址:", "http://localhost:11434")
             self._add_field_tk("model", "模型:", "")
         elif provider == "openai_compatible":
-            self._add_field_tk("base_url", "API 地址:", "https://api.openai.com/v1")
+            self._add_preset_selector_tk()
+            self._add_field_tk("base_url", "API 地址:", "https://api.siliconflow.com/v1")
             self._add_field_tk("api_key", "API 密钥:", "", show="*")
             self._add_field_tk("model", "模型:", "")
         elif provider == "anthropic":
@@ -170,6 +183,9 @@ class AISettingsDialog:
         elif provider == "gemini":
             self._add_field_tk("api_key", "API 密钥:", "", show="*")
             self._add_field_tk("model", "模型:", "")
+        elif provider == "mimo":
+            self._add_field_tk("api_key", "API 密钥:", "", show="*")
+            self._add_field_tk("model", "模型:", "mimo-v2-flash")
 
     def _add_field(self, key, label, default, show=None):
         row = ctk.CTkFrame(self.form_frame, fg_color="transparent")
@@ -181,6 +197,18 @@ class AISettingsDialog:
             entry.insert(0, default)
         self.fields[key] = entry
 
+    def _add_preset_selector(self):
+        row = ctk.CTkFrame(self.form_frame, fg_color="transparent")
+        row.pack(fill=tk.X, padx=12, pady=4)
+        ctk.CTkLabel(row, text="云端预设:", font=("微软雅黑", 11), width=80).pack(side=tk.LEFT)
+        self.preset_var = tk.StringVar(value="自定义")
+        values = ["自定义"] + [preset["label"] for preset in CLOUD_MODEL_PRESETS.values()]
+        combo = ctk.CTkComboBox(
+            row, values=values, variable=self.preset_var,
+            command=self._on_preset_change, font=("微软雅黑", 11),
+        )
+        combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+
     def _add_field_tk(self, key, label, default, show=None):
         row = tk.Frame(self.form_frame, bg="white")
         row.pack(fill=tk.X, padx=12, pady=4)
@@ -190,6 +218,21 @@ class AISettingsDialog:
         if default:
             entry.insert(0, default)
         self.fields[key] = entry
+
+    def _add_preset_selector_tk(self):
+        row = tk.Frame(self.form_frame, bg="white")
+        row.pack(fill=tk.X, padx=12, pady=4)
+        tk.Label(row, text="云端预设:", font=("微软雅黑", 11),
+                 bg="white", width=10, anchor="w").pack(side=tk.LEFT)
+        self.preset_var = tk.StringVar(value="自定义")
+        values = ["自定义"] + [preset["label"] for preset in CLOUD_MODEL_PRESETS.values()]
+        from tkinter import ttk
+        combo = ttk.Combobox(
+            row, values=values, textvariable=self.preset_var,
+            state="readonly", width=30,
+        )
+        combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+        combo.bind("<<ComboboxSelected>>", self._on_preset_change_tk)
 
     # ──── 事件处理 ────
 
@@ -210,17 +253,60 @@ class AISettingsDialog:
         self._load_current_config()
         self.test_label.config(text="")
 
+    def _on_preset_change(self, value=None):
+        self._apply_selected_preset()
+        self.test_label.configure(text="")
+
+    def _on_preset_change_tk(self, event=None):
+        self._apply_selected_preset()
+        self.test_label.config(text="")
+
+    def _poll_ui_queue(self):
+        try:
+            while True:
+                event = self._ui_queue.get_nowait()
+                kind = event[0]
+                if kind == "test_result":
+                    _, msg, color = event
+                    if ctk:
+                        self.test_label.configure(text=msg, text_color=color)
+                        self.btn_test.configure(state="normal")
+                    else:
+                        self.test_label.config(text=msg, fg=color)
+                        self.btn_test.config(state="normal")
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+
+        try:
+            if self.win.winfo_exists():
+                self.win.after(100, self._poll_ui_queue)
+        except tk.TclError:
+            return
+
+    def _selected_preset_key(self):
+        if self.preset_var is None:
+            return ""
+        return CLOUD_PRESET_LABELS.get(self.preset_var.get(), "")
+
+    def _apply_selected_preset(self):
+        preset_key = self._selected_preset_key()
+        if not preset_key:
+            return
+        preset = CLOUD_MODEL_PRESETS[preset_key]
+        self._set_field("base_url", preset["base_url"])
+        self._set_field("model", preset["model"])
+
     def _load_current_config(self):
         provider = self._current_provider_key()
         pcfg = self.config.get_provider_config(provider)
+        if provider == "openai_compatible" and self.preset_var is not None:
+            preset = CLOUD_MODEL_PRESETS.get(pcfg.get("preset", ""))
+            self.preset_var.set(preset["label"] if preset else "自定义")
         for key, entry in self.fields.items():
             val = pcfg.get(key, "")
-            if ctk and isinstance(entry, ctk.CTkEntry):
-                entry.delete(0, tk.END)
-                entry.insert(0, val)
-            else:
-                entry.delete(0, tk.END)
-                entry.insert(0, val)
+            self._set_field(key, val)
 
     def _get_field(self, key):
         entry = self.fields.get(key)
@@ -229,6 +315,13 @@ class AISettingsDialog:
         if ctk and isinstance(entry, ctk.CTkEntry):
             return entry.get().strip()
         return entry.get().strip()
+
+    def _set_field(self, key, value):
+        entry = self.fields.get(key)
+        if entry is None:
+            return
+        entry.delete(0, tk.END)
+        entry.insert(0, value or "")
 
     def _test_connection(self):
         if self._testing:
@@ -257,11 +350,7 @@ class AISettingsDialog:
             finally:
                 self._testing = False
 
-            def update_ui():
-                self.test_label.configure(text=msg, text_color=color) if ctk else self.test_label.config(text=msg, fg=color)
-                self.btn_test.configure(state="normal") if ctk else self.btn_test.config(state="normal")
-
-            self.win.after(0, update_ui)
+            self._ui_queue.put(("test_result", msg, color))
 
         threading.Thread(target=do_test, daemon=True).start()
 
@@ -270,6 +359,8 @@ class AISettingsDialog:
         self.config.provider = provider
         for key in self.fields:
             self.config._data.setdefault(provider, {})[key] = self._get_field(key)
+        if provider == "openai_compatible":
+            self.config._data.setdefault(provider, {})["preset"] = self._selected_preset_key()
         self.config.save()
         messagebox.showinfo("保存成功", "AI 设置已保存")
         if self.on_save:

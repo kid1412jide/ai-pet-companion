@@ -10,7 +10,7 @@ from pet_renderer import PetRenderer
 class PetCanvas:
     """萌系卡通猫咪控制器（大头小身体风格）"""
 
-    W, H = 280, 320
+    W, H = 280, 280
 
     def __init__(self, parent):
         self.canvas = tk.Canvas(parent, width=self.W, height=self.H,

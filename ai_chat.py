@@ -2,6 +2,10 @@
 
 import re
 import random
+import logging
+import threading
+
+logger = logging.getLogger(__name__)
 
 
 class AIChat:
@@ -33,6 +37,8 @@ class AIChat:
 在回复末尾，请用以下标记之一标注你感知到的主人情绪：
 [开心] [难过] [兴奋] [平静]
 
+只输出最终给主人的一句话和情绪标记，不要输出推理过程，不要使用 <think> 标签。
+
 示例回复：
 主人你好呀~今天想和我玩什么喵？[开心]"""
 
@@ -52,6 +58,7 @@ class AIChat:
     def __init__(self, provider=None):
         self.provider = provider
         self.conversation_history = []
+        self._history_lock = threading.Lock()
 
     def set_provider(self, provider):
         """运行时切换 Provider"""
@@ -86,16 +93,37 @@ class AIChat:
 
     def chat(self, user_input, pet_state=None):
         """发送消息，返回 (回复文本, 情绪标记)"""
-        if not self.is_available():
-            return self.fallback_chat(user_input)
+        return self._chat(user_input, pet_state=pet_state, record=True)
 
-        try:
+    def preview_chat(self, user_input, pet_state=None):
+        """生成回复但不写入会话历史，适合后台请求由 UI 层确认后再提交。"""
+        return self._chat(user_input, pet_state=pet_state, record=False)
+
+    def record_exchange(self, user_input, assistant_reply):
+        """提交一次已确认完成的对话到上下文历史。"""
+        with self._history_lock:
             self.conversation_history.append(
                 {"role": "user", "content": user_input}
             )
+            self.conversation_history.append(
+                {"role": "assistant", "content": assistant_reply}
+            )
+            self.conversation_history = self.conversation_history[-40:]
 
-            # 保留最近 10 轮对话作为上下文
-            recent = self.conversation_history[-20:]
+    def _chat(self, user_input, pet_state=None, record=True):
+        """发送消息，返回 (回复文本, 情绪标记)"""
+        try:
+            provider = self.provider
+            if provider is None:
+                raise RuntimeError("AI provider is not configured")
+
+            # 保留最近 10 轮对话作为上下文；后台请求先只拿快照，避免超时
+            # 或晚到的回复污染后续多轮对话。
+            with self._history_lock:
+                recent = [
+                    *self.conversation_history,
+                    {"role": "user", "content": user_input},
+                ][-20:]
 
             if pet_state:
                 system_prompt = self._build_system_prompt(pet_state)
@@ -105,23 +133,19 @@ class AIChat:
                     hunger=30, energy=80, affection=0, level=1,
                 )
 
-            reply = self.provider.send_message(recent, system_prompt)
-
-            reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
-
-            self.conversation_history.append(
-                {"role": "assistant", "content": reply}
-            )
+            raw_reply = provider.send_message(recent, system_prompt)
+            reply = self._normalize_reply(raw_reply)
 
             sentiment = self._extract_sentiment(reply)
             clean_reply = self._remove_sentiment_tag(reply)
 
+            if record:
+                self.record_exchange(user_input, clean_reply)
+
             return clean_reply, sentiment
 
         except Exception:
-            # 回滚刚才追加的用户消息，保持 history 轮替正确
-            if self.conversation_history and self.conversation_history[-1]["role"] == "user":
-                self.conversation_history.pop()
+            logger.warning("AI chat failed; using fallback reply", exc_info=True)
             return self.fallback_chat(user_input)
 
     def fallback_chat(self, user_input):
@@ -138,5 +162,41 @@ class AIChat:
     def _remove_sentiment_tag(self, text):
         return re.sub(r"\[(开心|难过|兴奋|平静)\]", "", text).strip()
 
+    def _normalize_reply(self, raw_reply):
+        """清理模型输出；清理后为空时抛异常，避免 UI 渲染空气泡。"""
+        if raw_reply is None:
+            raise ValueError("AI provider returned None")
+
+        raw_text = str(raw_reply).strip()
+        if not raw_text:
+            raise ValueError("AI provider returned an empty reply")
+
+        text = re.sub(
+            r"<think\b[^>]*>.*?</think>",
+            "",
+            raw_text,
+            flags=re.DOTALL | re.IGNORECASE,
+        ).strip()
+        text = re.sub(
+            r"<think\b[^>]*>.*$",
+            "",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        ).strip()
+
+        if not text:
+            logger.warning(
+                "AI reply became empty after removing reasoning content: %r",
+                raw_text[:300],
+            )
+            raise ValueError("AI reply has no visible content after cleanup")
+
+        if not self._remove_sentiment_tag(text):
+            logger.warning("AI reply only contained a sentiment tag: %r", raw_text[:300])
+            raise ValueError("AI reply only contained a sentiment tag")
+
+        return text
+
     def reset(self):
-        self.conversation_history.clear()
+        with self._history_lock:
+            self.conversation_history.clear()

@@ -4,6 +4,9 @@
 """
 
 import os, sys, io
+import logging
+import queue
+import re
 
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -22,10 +25,20 @@ from pet_state import PetState
 from pet_canvas import PetCanvas
 from ai_chat import AIChat
 from config import AppConfig
-from ai_providers import create_provider
+from ai_providers import REQUEST_TIMEOUT, create_provider
 from ai_settings_dialog import AISettingsDialog
 from file_manager import FileManager
 from os_operations import OSOperations
+from mini_pet_window import MiniPetWindow
+
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aipet.log")
+logging.basicConfig(
+    filename=LOG_FILE,
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    encoding="utf-8",
+)
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -143,7 +156,8 @@ class CTkProgressWithLabel(ctk.CTkFrame):
 class PetApp:
     TITLE = "AI 萌宠伴侣"
     WIN_W = 1000
-    WIN_H = 720
+    WIN_H = 780
+    AI_REPLY_TIMEOUT = REQUEST_TIMEOUT + 5
 
     def __init__(self):
         ctk.set_appearance_mode("light")
@@ -169,6 +183,11 @@ class PetApp:
         self.chat_history = []
         self._thinking = False
         self._think_start = 0
+        self._ui_queue = queue.Queue()
+        self._ai_request_id = 0
+        self._active_ai_request_id = None
+        self._ai_timeout_job = None
+        self._mini_win = None
 
         # UI
         self._build_menu()
@@ -179,6 +198,7 @@ class PetApp:
         self.pet_canvas.start_animations()
 
         self._update_all_ui()
+        self._poll_ui_queue()
         self._decay_timer()
         self._check_ai_status()
         self._auto_save_timer()
@@ -209,6 +229,10 @@ class PetApp:
         menubar.add_cascade(label=" AI ", menu=ai_menu)
         ai_menu.add_command(label="AI 模型设置", command=self._open_ai_settings)
 
+        view_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
+        menubar.add_cascade(label=" 视图 ", menu=view_menu)
+        view_menu.add_command(label="桌面宠物模式    Ctrl+M", command=self._enter_mini_mode)
+
         exp_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
         menubar.add_cascade(label=" 实验功能 ", menu=exp_menu)
         exp_menu.add_command(label="混合数据读写测试（int/float/bool/str）", command=self._test_mixed_data)
@@ -229,6 +253,7 @@ class PetApp:
 
         self.root.bind("<Control-s>", lambda e: self._save_game())
         self.root.bind("<Control-o>", lambda e: self._load_game())
+        self.root.bind("<Control-m>", lambda e: self._enter_mini_mode())
 
     # ==========================================================
     #  主界面布局
@@ -288,7 +313,7 @@ class PetApp:
         self.name_label = ctk.CTkLabel(card, text=self.pet.name,
                                        font=Theme.FONT_TITLE,
                                        text_color=Theme.ACCENT)
-        self.name_label.pack(pady=(14, 2))
+        self.name_label.pack(pady=(10, 2))
 
         self.level_label = ctk.CTkLabel(card, text="Lv.1",
                                         font=Theme.FONT_SUBTITLE,
@@ -301,7 +326,7 @@ class PetApp:
         self.mood_text_label = ctk.CTkLabel(card, text="心情: 开心 (^_^)",
                                             font=Theme.FONT_BODY,
                                             text_color=Theme.TEXT_DARK)
-        self.mood_text_label.pack(pady=(2, 8))
+        self.mood_text_label.pack(pady=(2, 4))
 
         # 分割线
         ctk.CTkFrame(card, height=1, fg_color=Theme.BORDER_LIGHT,
@@ -309,7 +334,7 @@ class PetApp:
 
         # 状态条
         status_frame = ctk.CTkFrame(card, fg_color="transparent")
-        status_frame.pack(fill=tk.X, padx=16, pady=6)
+        status_frame.pack(fill=tk.X, padx=16, pady=4)
 
         ctk.CTkLabel(status_frame, text="宠物状态",
                      font=Theme.FONT_SMALL,
@@ -338,7 +363,7 @@ class PetApp:
 
         # 操作按钮
         btn_frame = ctk.CTkFrame(card, fg_color="transparent")
-        btn_frame.pack(fill=tk.X, padx=16, pady=(4, 16))
+        btn_frame.pack(fill=tk.X, padx=16, pady=(4, 12))
         btn_frame.columnconfigure((0, 1, 2), weight=1)
 
         self.btn_feed = ctk.CTkButton(
@@ -500,11 +525,38 @@ class PetApp:
         self.time_label.configure(text=now)
         self.root.after(1000, self._update_clock)
 
+    def _poll_ui_queue(self):
+        """主线程轮询后台线程结果，避免后台线程直接触碰 Tk。"""
+        try:
+            while True:
+                event = self._ui_queue.get_nowait()
+                kind = event[0]
+                try:
+                    if kind == "ai_response":
+                        _, request_id, user_text, reply, sentiment = event
+                        self._handle_ai_response(request_id, user_text, reply, sentiment)
+                    elif kind == "ai_status":
+                        _, text, color, log_tag = event
+                        if not self._thinking:
+                            self.ai_label.configure(text=f"AI: {text}", text_color=color)
+                        self._log(f"AI状态: {text}", log_tag)
+                except Exception:
+                    logger.exception("Failed to process UI queue event: %s", kind)
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+
+        self.root.after(100, self._poll_ui_queue)
+
     # ==========================================================
     #  核心交互
     # ==========================================================
 
     def _on_send(self):
+        if self._thinking:
+            return
+
         text = self.input_entry.get().strip()
         if not text:
             return
@@ -515,6 +567,10 @@ class PetApp:
         self._append_chat_bubble(now, "主人", text, "owner")
         self.chat_history.append((now, "主人", text))
 
+        if self._is_pet_status_query(text):
+            self._handle_local_status_query(text)
+            return
+
         self.btn_send.configure(text="发送中", state="disabled")
         self.input_entry.configure(state="disabled")
 
@@ -524,26 +580,54 @@ class PetApp:
         self._think_start = datetime.now()
         self._update_thinking_ui()
 
-        threading.Thread(target=self._ai_reply, args=(text,), daemon=True).start()
+        self._ai_request_id += 1
+        self._active_ai_request_id = self._ai_request_id
+        pet_snapshot = PetState.from_dict(self.pet.to_dict())
+        self._ai_timeout_job = self.root.after(
+            self.AI_REPLY_TIMEOUT * 1000,
+            self._handle_ai_timeout,
+            self._active_ai_request_id,
+        )
 
-    def _ai_reply(self, text):
+        threading.Thread(
+            target=self._ai_reply,
+            args=(self._active_ai_request_id, text, pet_snapshot),
+            daemon=True,
+        ).start()
+
+    def _ai_reply(self, request_id, text, pet_snapshot):
         try:
-            reply, sentiment = self.ai.chat(text, pet_state=self.pet)
+            reply, sentiment = self.ai.preview_chat(text, pet_state=pet_snapshot)
         except Exception:
+            logger.exception("Unhandled AI reply error")
             reply, sentiment = self.ai.fallback_chat(text)
-        self.root.after(0, self._handle_ai_response, reply, sentiment)
+        self._ui_queue.put(("ai_response", request_id, text, reply, sentiment))
 
-    def _handle_ai_response(self, reply, sentiment):
+    def _handle_ai_response(self, request_id, user_text, reply, sentiment):
+        if request_id != self._active_ai_request_id:
+            logger.info("Ignoring stale AI response: request_id=%s", request_id)
+            return
+
+        if not str(reply or "").strip():
+            logger.warning("Received empty AI reply in UI handler; using fallback")
+            reply, sentiment = self.ai.fallback_chat(user_text)
+
+        if self._ai_timeout_job is not None:
+            self.root.after_cancel(self._ai_timeout_job)
+            self._ai_timeout_job = None
+
         self._remove_typing_bubble()
         # 停止思考计时，显示总耗时
         elapsed = 0
         if self._thinking:
             elapsed = int((datetime.now() - self._think_start).total_seconds())
         self._thinking = False
+        self._active_ai_request_id = None
 
         now = datetime.now().strftime("%H:%M:%S")
         self._append_chat_bubble(now, self.pet.name, reply, "pet")
         self.chat_history.append((now, self.pet.name, reply))
+        self.ai.record_exchange(user_text, reply)
 
         self.pet.chat_effect(sentiment)
         self._update_all_ui()
@@ -559,6 +643,127 @@ class PetApp:
         self.input_entry.focus()
 
         # 延迟恢复 AI 状态标签，让用户看到耗时
+        self.root.after(2000, self._check_ai_status)
+
+    def _is_pet_status_query(self, text):
+        """宠物自身状态查询走本地数据，避免推理模型返回空正文。"""
+        compact = re.sub(r"[\s，。！？!?、,.]+", "", text)
+        if not compact:
+            return False
+
+        owner_status_phrases = (
+            "我心情",
+            "我的心情",
+            "我状态",
+            "我的状态",
+            "我饿",
+            "我累",
+            "我困",
+        )
+        if any(phrase in compact for phrase in owner_status_phrases):
+            return False
+
+        direct_phrases = (
+            "饿不饿",
+            "饿了吗",
+            "饿吗",
+            "肚子饿",
+            "想吃",
+            "困不困",
+            "困了吗",
+            "困吗",
+            "累不累",
+            "累了吗",
+            "开心吗",
+            "难过吗",
+            "几级",
+        )
+        if any(phrase in compact for phrase in direct_phrases):
+            return True
+
+        pet_subjects = ("你", self.pet.name, "宠物", "小猫", "猫猫", "猫咪")
+        status_words = ("状态", "情况", "心情", "饥饿", "精力", "体力", "好感", "等级")
+        time_or_question = ("现在", "目前", "当前", "怎么样", "如何", "怎样", "多少", "多少级")
+        return (
+            any(subject in compact for subject in pet_subjects)
+            and any(word in compact for word in status_words)
+            and any(word in compact for word in time_or_question)
+        )
+
+    def _handle_local_status_query(self, user_text):
+        reply, sentiment = self._build_pet_status_reply(user_text)
+        now = datetime.now().strftime("%H:%M:%S")
+        self._append_chat_bubble(now, self.pet.name, reply, "pet")
+        self.chat_history.append((now, self.pet.name, reply))
+        self.ai.record_exchange(user_text, reply)
+
+        self._update_all_ui()
+        self._log("本地状态回复（未调用 AI）", "info")
+        self.input_entry.focus()
+
+    def _build_pet_status_reply(self, text):
+        compact = re.sub(r"[\s，。！？!?、,.]+", "", text)
+        hunger_text = self._describe_hunger()
+        energy_text = self._describe_energy()
+        mood_text = f"{self.pet.get_mood_text()} {self.pet.get_mood_emoji()}"
+
+        if any(word in compact for word in ("饿不饿", "饿了吗", "饿吗", "肚子饿", "想吃", "饥饿")):
+            reply = f"我现在{hunger_text}，饥饿值 {self.pet.hunger}/100 喵~"
+        elif any(word in compact for word in ("困不困", "困了吗", "困吗", "累不累", "累了吗", "精力", "体力")):
+            reply = f"我现在{energy_text}，精力 {self.pet.energy}/100 喵~"
+        elif any(word in compact for word in ("心情", "开心吗", "难过吗")):
+            reply = f"我现在心情是{mood_text}，心情值 {self.pet.mood}/100 喵~"
+        elif any(word in compact for word in ("好感", "等级", "几级")):
+            reply = f"我现在 Lv.{self.pet.level}，好感度 {self.pet.affection}/1000，越来越亲近主人喵~"
+        else:
+            reply = (
+                f"我现在心情{mood_text}，{hunger_text}，{energy_text}；"
+                f"Lv.{self.pet.level}，好感 {self.pet.affection}/1000 喵~"
+            )
+
+        if self.pet.hunger >= 70 or self.pet.energy < 20 or self.pet.mood < 30:
+            sentiment = "难过"
+        elif self.pet.mood >= 80:
+            sentiment = "开心"
+        else:
+            sentiment = "平静"
+        return reply, sentiment
+
+    def _describe_hunger(self):
+        if self.pet.hunger >= 80:
+            return "真的很饿，想吃小鱼干"
+        if self.pet.hunger >= 60:
+            return "有点饿了"
+        if self.pet.hunger >= 30:
+            return "还不太饿"
+        return "肚子很满足"
+
+    def _describe_energy(self):
+        if self.pet.energy >= 80:
+            return "精力满满"
+        if self.pet.energy >= 50:
+            return "还有精神"
+        if self.pet.energy >= 20:
+            return "有点累"
+        return "很困，想睡一会儿"
+
+    def _handle_ai_timeout(self, request_id):
+        if request_id != self._active_ai_request_id or not self._thinking:
+            return
+
+        elapsed = int((datetime.now() - self._think_start).total_seconds())
+        self._ai_timeout_job = None
+        self._thinking = False
+        self._active_ai_request_id = None
+        self._remove_typing_bubble()
+        self._append_system_message(
+            f"AI 请求超过 {elapsed} 秒未返回，已恢复输入，可以重试。"
+        )
+        self._log(f"AI回复超时（{elapsed}秒），已恢复输入", "warn")
+        self.ai_label.configure(text="AI: 本次回复超时", text_color="#FFD3B4")
+        self.btn_send.configure(text="发送", state="normal")
+        self.input_entry.configure(state="normal")
+        self.input_entry.focus()
         self.root.after(2000, self._check_ai_status)
 
     def _update_thinking_ui(self):
@@ -610,10 +815,14 @@ class PetApp:
         self._pet_action(self.pet.rest())
 
     def _pet_action(self, msg):
-        now = datetime.now().strftime("%H:%M:%S")
-        self._append_chat_bubble(now, "系统", msg, "system")
+        self._append_system_message(msg)
         self._update_all_ui()
         self._log(msg, "success")
+
+    def _append_system_message(self, msg):
+        now = datetime.now().strftime("%H:%M:%S")
+        self._append_chat_bubble(now, "系统", msg, "system")
+        self.chat_history.append((now, "系统", msg))
 
     # ==========================================================
     #  聊天气泡渲染
@@ -672,19 +881,23 @@ class PetApp:
 
     def _check_ai_status(self):
         def check():
-            ok = self.ai.is_available()
-            name = self.ai.get_display_name()
-            if ok:
-                text = f"{name} 已连接"
-                color = "#A8E6CF"
-            else:
-                text = f"{name} 未连接"
+            try:
+                ok = self.ai.is_available()
+                name = self.ai.get_display_name()
+                if ok:
+                    text = f"{name} 已连接"
+                    color = "#A8E6CF"
+                    log_tag = "success"
+                else:
+                    text = f"{name} 未连接"
+                    color = "#FFD3B4"
+                    log_tag = "warn"
+            except Exception as exc:
+                logger.exception("AI status check failed")
+                text = f"状态检测失败: {exc}"
                 color = "#FFD3B4"
-            def update():
-                if not self._thinking:  # 思考中不覆盖标签
-                    self.ai_label.configure(text=f"AI: {text}", text_color=color)
-            self.root.after(0, update)
-            self._log(f"AI状态: {text}", "success" if ok else "warn")
+                log_tag = "warn"
+            self._ui_queue.put(("ai_status", text, color, log_tag))
         threading.Thread(target=check, daemon=True).start()
 
     # ==========================================================
@@ -699,6 +912,66 @@ class PetApp:
             self.provider = new_provider
             self._check_ai_status()
         AISettingsDialog(self.root, self.app_config, on_save=on_save)
+
+    # ==========================================================
+    #  桌面宠物模式
+    # ==========================================================
+
+    def _enter_mini_mode(self):
+        """切换到桌面宠物迷你模式"""
+        if self._mini_win:
+            # 已经在迷你模式，把窗口提到前面
+            try:
+                self._mini_win.win.lift()
+                self._mini_win.win.focus_force()
+            except Exception:
+                pass
+            return
+
+        # 隐藏主窗口
+        self.pet_canvas.stop_animations()
+        self.root.withdraw()
+
+        # 创建迷你窗口
+        self._mini_win = MiniPetWindow(
+            parent=self.root,
+            pet_state=self.pet,
+            on_restore=self._restore_from_mini,
+            on_chat=self._mini_chat,
+            on_exit=self._exit_from_mini,
+        )
+
+        self._log("已切换到桌面宠物模式", "info")
+
+    def _restore_from_mini(self):
+        """从迷你模式恢复到完整模式"""
+        if self._mini_win:
+            self._mini_win.destroy()
+            self._mini_win = None
+
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+        # 同步 UI
+        self.name_label.configure(text=self.pet.name)
+        self.pet_canvas.set_pet_name(self.pet.name)
+        self._update_all_ui()
+        self.pet_canvas.start_animations()
+
+        self._log("已恢复完整模式", "info")
+
+    def _mini_chat(self):
+        """从迷你模式跳转到聊天"""
+        self._restore_from_mini()
+        self.input_entry.focus()
+
+    def _exit_from_mini(self):
+        """从迷你模式退出整个应用"""
+        if self._mini_win:
+            self._mini_win.destroy()
+            self._mini_win = None
+        self._on_close()
 
     # ==========================================================
     #  存档操作
@@ -718,8 +991,9 @@ class PetApp:
             chat_path = OSOperations.get_save_path("chat_history.txt")
             FileManager.save_pet_state_bin(self.pet, state_path)
             FileManager.save_chat_history_txt(self.chat_history, chat_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Silent save failed", exc_info=True)
+            self._log(f"自动存档失败: {exc}", "warn")
 
     def _save_game(self):
         try:
@@ -755,7 +1029,12 @@ class PetApp:
                 self.chat_display._textbox.delete("1.0", tk.END)
                 self.chat_display.configure(state="disabled")
                 for time_str, role, content in self.chat_history:
-                    style = "owner" if role == "主人" else "pet"
+                    if role == "主人":
+                        style = "owner"
+                    elif role == "系统":
+                        style = "system"
+                    else:
+                        style = "pet"
                     self._append_chat_bubble(time_str, role, content, style)
                 self._log("对话历史已恢复", "info")
             except FileNotFoundError:
@@ -949,12 +1228,18 @@ class PetApp:
             "   AI 会根据宠物的实时状态（心情/饥饿/精力等）来回复\n"
             "2. 点击[喂食/玩耍/休息]按钮与宠物互动\n"
             "3. 菜单栏 > AI > AI 模型设置 可切换不同 AI 提供商\n"
-            "4. 菜单栏 > 实验功能 可运行实验要求的各项测试\n"
-            "5. 菜单栏 > 文件 可保存/加载存档\n"
-            "6. 宠物状态会每分钟自动衰减，记得常来看它！\n\n"
+            "4. 菜单栏 > 视图 > 桌面宠物模式 可将宠物放到桌面上\n"
+            "5. 菜单栏 > 实验功能 可运行实验要求的各项测试\n"
+            "6. 菜单栏 > 文件 可保存/加载存档\n"
+            "7. 宠物状态会每分钟自动衰减，记得常来看它！\n\n"
+            "桌面宠物模式:\n"
+            "  右键菜单可喂食/玩耍/休息/聊天\n"
+            "  双击宠物返回完整模式\n"
+            "  左键拖拽移动位置\n\n"
             "快捷键:\n"
             "  Ctrl+S  保存存档\n"
             "  Ctrl+O  加载存档\n"
+            "  Ctrl+M  桌面宠物模式\n"
             "  Enter   发送消息"
         )
 
@@ -964,11 +1249,14 @@ class PetApp:
             "融合 UI设计、文件操作、OS扩展操作\n\n"
             "技术栈:\n"
             "- Python + customtkinter 现代 UI\n"
-            "- 多 AI 提供商支持 (Ollama/OpenAI/Anthropic/Gemini)\n"
+            "- 多 AI 提供商支持:\n"
+            "    Ollama (本地) / OpenAI 兼容 / Claude / Gemini\n"
+            "    小米 MiMo (mimo-v2-flash/v2.5-pro/v2.5)\n"
             "- 增强版程序化宠物渲染\n"
             "- 文件读写 (文本/二进制/seek/tell)\n"
             "- OS 文件系统操作\n\n"
-            "AI 能感知宠物实时状态，给出符合实情的回复"
+            "AI 能感知宠物实时状态，给出符合实情的回复\n\n"
+            "MiMo API: https://token-plan-cn.xiaomimimo.com"
         )
 
     # ==========================================================
@@ -976,6 +1264,9 @@ class PetApp:
     # ==========================================================
 
     def _on_close(self):
+        if self._mini_win:
+            self._mini_win.destroy()
+            self._mini_win = None
         if self.chat_history:
             if messagebox.askyesno("退出", "是否保存存档后再退出？"):
                 self._save_game()

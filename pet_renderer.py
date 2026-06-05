@@ -3,21 +3,11 @@
 import os
 import math
 import random
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
 
 # 图片资源目录
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "pet")
-
-# 心情值到图片文件名的映射（从高到低匹配）
-MOOD_SPRITES = [
-    (80, "excited.png"),
-    (60, "happy.png"),
-    (40, "normal.png"),
-    (20, "sad.png"),
-    (-1, "angry.png"),
-]
-
 
 class PetRenderer:
     """增强版宠物程序化渲染 + 图片精灵支持
@@ -97,12 +87,10 @@ class PetRenderer:
             if img:
                 return img
 
-        # 根据心情匹配
-        for threshold, filename in MOOD_SPRITES:
-            if mood > threshold:
-                img = self._load_sprite(filename)
-                if img:
-                    return img
+        filename = self._sprite_filename_for_mood(mood)
+        img = self._load_sprite(filename)
+        if img:
+            return img
 
         # 兜底：通用 pet.png
         img = self._load_sprite("pet.png")
@@ -118,6 +106,18 @@ class PetRenderer:
                         return img
         return None
 
+    def _sprite_filename_for_mood(self, mood):
+        """按 README 中的心情区间选择精灵文件"""
+        if mood > 80:
+            return "excited.png"
+        if mood >= 60:
+            return "happy.png"
+        if mood >= 40:
+            return "normal.png"
+        if mood >= 20:
+            return "sad.png"
+        return "angry.png"
+
     # ─── 渲染入口 ───
 
     def render(self, mood, level, tail_t, blinking, bounce,
@@ -126,26 +126,19 @@ class PetRenderer:
         sprite = self._get_sprite_for_state(mood, sleeping)
 
         if sprite is not None:
-            return self._render_sprite(sprite, bounce, particles, pet_name)
+            return self._render_sprite(sprite, pet_name)
         else:
             return self._render_procedural(mood, level, tail_t, blinking,
                                            bounce, particles, sleeping, pet_name)
 
-    def _render_sprite(self, sprite, bounce, particles, pet_name):
-        """使用精灵图渲染"""
+    def _render_sprite(self, sprite, pet_name):
+        """使用静态精灵图渲染"""
         canvas = Image.new("RGBA", (self.w, self.h), (255, 255, 255, 0))
 
-        # 居中放置，加上弹跳偏移
+        # 居中放置，底部留出名字显示空间
         x = (self.w - sprite.width) // 2
-        y = (self.h - 24 - sprite.height) // 2 + int(bounce)
-
-        # 粘贴精灵图（使用 alpha 通道合成）
+        y = (self.h - 24 - sprite.height) // 2
         canvas.paste(sprite, (x, y), sprite)
-
-        # 叠加粒子效果
-        if particles:
-            d = ImageDraw.Draw(canvas)
-            self._stars(d, 1, particles)
 
         return canvas, pet_name
 

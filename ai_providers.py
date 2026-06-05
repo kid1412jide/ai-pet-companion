@@ -1,4 +1,4 @@
-"""AI 提供商抽象层 — 支持 Ollama / OpenAI 兼容 / Anthropic / Gemini"""
+"""AI 提供商抽象层 — 支持 Ollama / OpenAI 兼容 / Anthropic / Gemini / 小米 MiMo"""
 
 import concurrent.futures
 from abc import ABC, abstractmethod
@@ -36,7 +36,7 @@ class AIProvider(ABC):
 class OllamaProvider(AIProvider):
     """本地 Ollama 提供商"""
 
-    def __init__(self, base_url="http://localhost:11434", model="gemma4:e4b"):
+    def __init__(self, base_url="http://localhost:11434", model="qwen3.5:0.8b"):
         self.base_url = base_url
         self.model = model
 
@@ -71,7 +71,7 @@ class OllamaProvider(AIProvider):
             resp = client.list()
             return [m["name"] for m in resp.get("models", [])]
         except Exception:
-            return ["gemma4:e4b", "llama3.2", "qwen2.5:7b"]
+            return ["qwen3.5:0.8b", "qwen2.5:1.5b", "llama3.2:1b"]
 
 
 # ──────────────────── OpenAI 兼容 ────────────────────
@@ -80,13 +80,16 @@ class OpenAICompatibleProvider(AIProvider):
     """OpenAI / DeepSeek / Moonshot / Qwen 等兼容 API"""
 
     DEFAULT_MODELS = [
-        "gpt-4o-mini", "gpt-4o",
-        "deepseek-chat", "deepseek-reasoner",
-        "moonshot-v1-8k",
-        "qwen-turbo", "qwen-plus",
+        "Qwen/Qwen3-8B",
+        "Qwen/Qwen2.5-7B-Instruct",
+        "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+        "qwen-turbo",
+        "qwen-plus",
+        "glm-4-flash",
+        "deepseek-chat",
     ]
 
-    def __init__(self, base_url, api_key, model="gpt-4o-mini"):
+    def __init__(self, base_url, api_key, model="Qwen/Qwen3-8B"):
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
@@ -232,6 +235,68 @@ class GeminiProvider(AIProvider):
         return list(self.DEFAULT_MODELS)
 
 
+# ──────────────────── 小米 MiMo ────────────────────
+
+class MiMoProvider(AIProvider):
+    """小米 MiMo API — 直连官方 Token Plan
+
+    官方平台: https://platform.xiaomimimo.com
+    文档: https://platform.xiaomimimo.com/docs/zh-CN/quick-start/model
+    """
+
+    BASE_URL = "https://token-plan-cn.xiaomimimo.com/v1"
+
+    DEFAULT_MODELS = [
+        "mimo-v2-flash",
+        "mimo-v2.5-pro",
+        "mimo-v2.5",
+        "mimo-v2-pro",
+        "mimo-v2-omni",
+    ]
+
+    def __init__(self, api_key, model="mimo-v2-flash"):
+        self.api_key = api_key
+        self.model = model
+
+    @property
+    def display_name(self):
+        return f"MiMo ({self.model})"
+
+    def _make_client(self):
+        from openai import OpenAI
+        return OpenAI(
+            api_key=self.api_key,
+            base_url=self.BASE_URL,
+            timeout=REQUEST_TIMEOUT,
+        )
+
+    def is_available(self):
+        try:
+            client = self._make_client()
+            client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=5,
+            )
+            return True
+        except Exception:
+            return False
+
+    def send_message(self, messages, system_prompt):
+        client = self._make_client()
+        full_messages = [{"role": "system", "content": system_prompt}, *messages]
+        resp = client.chat.completions.create(
+            model=self.model,
+            messages=full_messages,
+            max_tokens=200,
+            temperature=0.8,
+        )
+        return resp.choices[0].message.content
+
+    def list_models(self):
+        return list(self.DEFAULT_MODELS)
+
+
 # ──────────────────── 工厂方法 ────────────────────
 
 def create_provider(config) -> AIProvider:
@@ -242,13 +307,13 @@ def create_provider(config) -> AIProvider:
     if provider_name == "ollama":
         return OllamaProvider(
             base_url=pcfg.get("base_url", "http://localhost:11434"),
-            model=pcfg.get("model", "gemma4:e4b"),
+            model=pcfg.get("model", "qwen3.5:0.8b"),
         )
     elif provider_name == "openai_compatible":
         return OpenAICompatibleProvider(
-            base_url=pcfg.get("base_url", "https://api.openai.com/v1"),
+            base_url=pcfg.get("base_url", "https://api.siliconflow.com/v1"),
             api_key=pcfg.get("api_key", ""),
-            model=pcfg.get("model", "gpt-4o-mini"),
+            model=pcfg.get("model", "Qwen/Qwen3-8B"),
         )
     elif provider_name == "anthropic":
         return AnthropicProvider(
@@ -259,6 +324,11 @@ def create_provider(config) -> AIProvider:
         return GeminiProvider(
             api_key=pcfg.get("api_key", ""),
             model=pcfg.get("model", "gemini-2.0-flash"),
+        )
+    elif provider_name == "mimo":
+        return MiMoProvider(
+            api_key=pcfg.get("api_key", ""),
+            model=pcfg.get("model", "mimo-v2-flash"),
         )
     else:
         return OllamaProvider()
