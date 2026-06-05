@@ -87,12 +87,3 @@ class OSOperations:
             "total_size": total_size,
             "root": cls.SAVE_ROOT,
         }
-
-    @classmethod
-    def create_number_file_for_experiment(cls):
-        """实验要求：在D盘建文件夹，构造含10个整数的文本文件"""
-        from file_manager import FileManager
-        cls.create_save_dir()
-        filepath = cls.get_save_path("numbers.txt")
-        numbers = FileManager.create_number_file(filepath, 10)
-        return filepath, numbers

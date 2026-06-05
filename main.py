@@ -1,6 +1,6 @@
 """AI 萌宠伴侣 — 主程序
 
-实验十二：融合 UI、文件操作、OS 扩展操作的 AI 使能应用
+桌面电子宠物应用，整合宠物互动、AI 对话、语音交互和存档管理。
 """
 
 import os, sys, io
@@ -30,6 +30,7 @@ from ai_settings_dialog import AISettingsDialog
 from file_manager import FileManager
 from os_operations import OSOperations
 from mini_pet_window import MiniPetWindow
+from voice_io import MiMoSpeechRecognizer, MiMoSpeechSpeaker, VoiceInputError
 
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aipet.log")
 logging.basicConfig(
@@ -133,20 +134,24 @@ class CTkProgressWithLabel(ctk.CTkFrame):
             self, width=width, height=height, corner_radius=6,
             progress_color=color, fg_color="#E8E2DA",
         )
-        self._bar.pack(fill=tk.X)
+        self._bar.grid(row=0, column=0, sticky="ew")
         self._bar.set(0.5)
         self._label = ctk.CTkLabel(
-            self._bar, text="50%", font=("微软雅黑", 8, "bold"),
-            text_color="white",
+            self, text="50%", width=44, height=20, corner_radius=7,
+            fg_color="#F8F5F0", font=("微软雅黑", 9, "bold"),
+            text_color=Theme.TEXT_DARK,
         )
-        self._label.place(relx=0.5, rely=0.5, anchor="center")
+        self._label.grid(row=0, column=1, padx=(8, 0), sticky="e")
+        self.grid_columnconfigure(0, weight=1)
 
     def set_value(self, val):
-        v = max(0, min(100, val))
+        v = int(round(max(0, min(100, val))))
         self._bar.set(v / 100)
+        label_color = Theme.TEXT_MID if v == 0 else Theme.TEXT_DARK
         self._label.configure(
             text=f"{v}%",
-            text_color="white" if v > 20 else Theme.TEXT_MID,
+            text_color=label_color,
+            fg_color="#F8F5F0" if v == 0 else "#FFFDF8",
         )
 
 
@@ -167,11 +172,7 @@ class PetApp:
         self.root.title(self.TITLE)
         self.root.geometry(f"{self.WIN_W}x{self.WIN_H}")
         self.root.resizable(False, False)
-
-        try:
-            self.root.iconbitmap(default="")
-        except Exception:
-            pass
+        self._set_window_icon()
 
         # 配置 & AI
         self.app_config = AppConfig()
@@ -188,6 +189,18 @@ class PetApp:
         self._active_ai_request_id = None
         self._ai_timeout_job = None
         self._mini_win = None
+        self._voice_listening = False
+        self._voice_output_enabled = tk.BooleanVar(value=True)
+        # 语音模块使用当前 MiMo 提供商的 API 配置
+        mimo_cfg = self.app_config.get_provider_config("mimo")
+        mimo_key = mimo_cfg.get("api_key", "")
+        mimo_url = mimo_cfg.get("base_url", "https://token-plan-cn.xiaomimimo.com/v1")
+        self.speech_recognizer = MiMoSpeechRecognizer(
+            base_url=mimo_url, api_key=mimo_key,
+        )
+        self.speech_speaker = MiMoSpeechSpeaker(
+            base_url=mimo_url, api_key=mimo_key,
+        )
 
         # UI
         self._build_menu()
@@ -213,33 +226,31 @@ class PetApp:
 
     def _build_menu(self):
         menubar = tk.Menu(self.root, font=Theme.FONT_SMALL)
+        self._menubar = menubar
         self.root.config(menu=menubar)
 
-        file_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
-        menubar.add_cascade(label=" 文件 ", menu=file_menu)
-        file_menu.add_command(label="保存存档        Ctrl+S", command=self._save_game)
-        file_menu.add_command(label="加载存档        Ctrl+O", command=self._load_game)
-        file_menu.add_separator()
-        file_menu.add_command(label="导出对话记录（文本）", command=self._export_txt)
-        file_menu.add_command(label="导出宠物状态（二进制）", command=self._export_bin)
-        file_menu.add_separator()
-        file_menu.add_command(label="退出", command=self._on_close)
+        save_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
+        menubar.add_cascade(label=" 存档 ", menu=save_menu)
+        save_menu.add_command(label="保存存档        Ctrl+S", command=self._save_game)
+        save_menu.add_command(label="加载存档        Ctrl+O", command=self._load_game)
+        save_menu.add_command(label="查看存档目录信息", command=self._show_save_info)
+        save_menu.add_separator()
+        save_menu.add_command(label="导出对话记录（文本）", command=self._export_txt)
+        save_menu.add_command(label="导出宠物状态（二进制）", command=self._export_bin)
 
         ai_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
         menubar.add_cascade(label=" AI ", menu=ai_menu)
         ai_menu.add_command(label="AI 模型设置", command=self._open_ai_settings)
 
+        menubar.add_command(
+            label=self._voice_menu_label(),
+            command=self._toggle_voice_output,
+        )
+        self._voice_menu_index = menubar.index("end")
+
         view_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
         menubar.add_cascade(label=" 视图 ", menu=view_menu)
         view_menu.add_command(label="桌面宠物模式    Ctrl+M", command=self._enter_mini_mode)
-
-        exp_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
-        menubar.add_cascade(label=" 实验功能 ", menu=exp_menu)
-        exp_menu.add_command(label="混合数据读写测试（int/float/bool/str）", command=self._test_mixed_data)
-        exp_menu.add_command(label="创建含10个整数的数字文件", command=self._test_number_file)
-        exp_menu.add_command(label="seek/tell 修改第3、6个数字", command=self._test_seek_tell)
-        exp_menu.add_separator()
-        exp_menu.add_command(label="查看存档目录信息", command=self._show_save_info)
 
         pet_menu = tk.Menu(menubar, tearoff=0, font=Theme.FONT_SMALL)
         menubar.add_cascade(label=" 宠物 ", menu=pet_menu)
@@ -251,9 +262,33 @@ class PetApp:
         help_menu.add_command(label="使用说明", command=self._show_help)
         help_menu.add_command(label="关于", command=self._show_about)
 
+        menubar.add_command(label=" 退出 ", command=self._on_close)
+
         self.root.bind("<Control-s>", lambda e: self._save_game())
         self.root.bind("<Control-o>", lambda e: self._load_game())
         self.root.bind("<Control-m>", lambda e: self._enter_mini_mode())
+
+    def _resource_path(self, *parts):
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(base_dir, *parts)
+
+    def _set_window_icon(self):
+        png_path = self._resource_path("assets", "app_icon.png")
+        ico_path = self._resource_path("assets", "app_icon.ico")
+
+        try:
+            if os.path.exists(png_path):
+                self._app_icon = tk.PhotoImage(file=png_path)
+                self.root.iconphoto(True, self._app_icon)
+        except Exception as exc:
+            logger.warning("Failed to load PNG window icon: %s", exc)
+
+        if sys.platform.startswith("win"):
+            try:
+                if os.path.exists(ico_path):
+                    self.root.iconbitmap(ico_path)
+            except Exception as exc:
+                logger.warning("Failed to load ICO window icon: %s", exc)
 
     # ==========================================================
     #  主界面布局
@@ -299,6 +334,19 @@ class PetApp:
                                      font=("微软雅黑", 13, "bold"),
                                      text_color="white")
         self.ai_label.pack(side=tk.RIGHT, padx=16)
+
+        self.voice_output_switch = ctk.CTkSwitch(
+            hdr, text="朗读回复", variable=self._voice_output_enabled,
+            command=self._on_voice_output_switch,
+            font=("微软雅黑", 11, "bold"),
+            text_color="white",
+            button_color="#FFFFFF",
+            button_hover_color="#FFF4EA",
+            progress_color="#2ECC71",
+            fg_color="#D96C28",
+            width=92,
+        )
+        self.voice_output_switch.pack(side=tk.RIGHT, padx=(0, 8))
 
     # ==========================================================
     #  左侧面板
@@ -468,6 +516,14 @@ class PetApp:
         self.input_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         self.input_entry.bind("<Return>", lambda e: self._on_send())
 
+        self.btn_voice = ctk.CTkButton(
+            input_bar, text="🎙", font=("微软雅黑", 15, "bold"),
+            width=42, height=38, corner_radius=10,
+            fg_color="#8E7CC3", hover_color="#7A68AD",
+            text_color="white", command=self._on_voice_input)
+        self.btn_voice.pack(side=tk.RIGHT, padx=(0, 8))
+        Tooltip(self.btn_voice, "语音输入：说完后自动填入输入框")
+
         self.btn_send = ctk.CTkButton(
             input_bar, text="发送", font=Theme.FONT_BUTTON,
             width=80, height=38, corner_radius=10,
@@ -540,6 +596,14 @@ class PetApp:
                         if not self._thinking:
                             self.ai_label.configure(text=f"AI: {text}", text_color=color)
                         self._log(f"AI状态: {text}", log_tag)
+                    elif kind == "voice_text":
+                        _, text = event
+                        self._handle_voice_text(text)
+                    elif kind == "voice_error":
+                        _, message = event
+                        self._handle_voice_error(message)
+                    elif kind == "voice_done":
+                        self._finish_voice_listening()
                 except Exception:
                     logger.exception("Failed to process UI queue event: %s", kind)
         except queue.Empty:
@@ -637,6 +701,7 @@ class PetApp:
             self.pet_canvas.spawn_stars()
 
         self._log(f"AI回复情绪: {sentiment}（耗时 {elapsed}秒）", "info")
+        self._speak_pet_reply(reply)
 
         self.btn_send.configure(text="发送", state="normal")
         self.input_entry.configure(state="normal")
@@ -699,6 +764,7 @@ class PetApp:
 
         self._update_all_ui()
         self._log("本地状态回复（未调用 AI）", "info")
+        self._speak_pet_reply(reply)
         self.input_entry.focus()
 
     def _build_pet_status_reply(self, text):
@@ -818,6 +884,82 @@ class PetApp:
         self._append_system_message(msg)
         self._update_all_ui()
         self._log(msg, "success")
+        self._speak_pet_reply(msg)
+
+    # ==========================================================
+    #  语音输入 / 输出
+    # ==========================================================
+
+    def _toggle_voice_output(self):
+        self._voice_output_enabled.set(not self._voice_output_enabled.get())
+        self._apply_voice_output_state()
+
+    def _on_voice_output_switch(self):
+        self._apply_voice_output_state()
+
+    def _apply_voice_output_state(self):
+        enabled = bool(self._voice_output_enabled.get())
+        self.speech_speaker.enabled = enabled
+        self._refresh_voice_menu_label()
+        state = "开启" if enabled else "关闭"
+        self._log(f"语音朗读已{state}", "info")
+
+    def _voice_menu_label(self):
+        state = "开" if self._voice_output_enabled.get() else "关"
+        return f" 朗读宠物回复: {state} "
+
+    def _refresh_voice_menu_label(self):
+        if hasattr(self, "_menubar") and hasattr(self, "_voice_menu_index"):
+            self._menubar.entryconfigure(
+                self._voice_menu_index,
+                label=self._voice_menu_label(),
+            )
+
+    def _speak_pet_reply(self, text):
+        if self._voice_output_enabled.get():
+            self.speech_speaker.speak(text)
+
+    def _on_voice_input(self):
+        if self._voice_listening or self._thinking:
+            return
+
+        self._voice_listening = True
+        self.btn_voice.configure(text="听", state="disabled")
+        self.status_label.configure(text="正在听主人说话...")
+        self._log("开始语音输入", "info")
+
+        threading.Thread(target=self._listen_voice_once, daemon=True).start()
+
+    def _listen_voice_once(self):
+        try:
+            text = self.speech_recognizer.listen_once()
+            if text:
+                self._ui_queue.put(("voice_text", text))
+            else:
+                self._ui_queue.put(("voice_error", "没有识别到有效内容。"))
+        except VoiceInputError as exc:
+            self._ui_queue.put(("voice_error", str(exc)))
+        except Exception as exc:
+            logger.exception("Voice input failed")
+            self._ui_queue.put(("voice_error", f"语音输入失败: {exc}"))
+        finally:
+            self._ui_queue.put(("voice_done",))
+
+    def _handle_voice_text(self, text):
+        self.input_entry.configure(state="normal")
+        self.input_entry.delete(0, tk.END)
+        self.input_entry.insert(0, text)
+        self.input_entry.focus()
+        self._log(f"语音识别: {text}", "success")
+
+    def _handle_voice_error(self, message):
+        self._append_system_message(message)
+        self._log(message, "warn")
+
+    def _finish_voice_listening(self):
+        self._voice_listening = False
+        self.btn_voice.configure(text="🎙", state="normal")
+        self._update_all_ui()
 
     def _append_system_message(self, msg):
         now = datetime.now().strftime("%H:%M:%S")
@@ -1062,91 +1204,8 @@ class PetApp:
             self._log(f"状态已导出: {path}", "success")
 
     # ==========================================================
-    #  实验功能
+    #  存档信息
     # ==========================================================
-
-    def _test_mixed_data(self):
-        txt_path = OSOperations.get_save_path("mixed_data.txt")
-        bin_path = OSOperations.get_save_path("mixed_data.dat")
-
-        original = FileManager.save_mixed_data(txt_path, bin_path)
-        txt_lines, bin_data = FileManager.load_and_verify(txt_path, bin_path)
-
-        result = (
-            "=" * 50 + "\n"
-            "  混合数据读写测试\n"
-            "=" * 50 + "\n\n"
-            f"原始数据: {original}\n"
-            f"数据类型: {[type(x).__name__ for x in original]}\n\n"
-            "--- 文本文件读出 ---\n"
-        )
-        for line in txt_lines:
-            result += f"  {line}\n"
-        result += (
-            f"\n--- 二进制文件读出 ---\n"
-            f"  {bin_data}\n\n"
-            f"文本验证: {'通过' if [str(x) for x in original] == txt_lines else '失败'}\n"
-            f"二进制验证: {'通过' if bin_data == original else '失败'}\n"
-        )
-
-        self._log("混合数据读写测试完成", "success")
-        self._show_result_window("混合数据读写测试", result)
-
-    def _test_number_file(self):
-        filepath, numbers = OSOperations.create_number_file_for_experiment()
-        result = (
-            "=" * 50 + "\n"
-            "  创建数字文件\n"
-            "=" * 50 + "\n\n"
-            f"文件路径: {filepath}\n"
-            f"10个随机整数:\n"
-        )
-        for i, n in enumerate(numbers):
-            result += f"  第 {i + 1:2d} 个: {n}\n"
-
-        self._log(f"数字文件已创建: {filepath}", "success")
-        self._show_result_window("创建数字文件", result)
-
-    def _test_seek_tell(self):
-        filepath = OSOperations.get_save_path("numbers.txt")
-
-        if not os.path.exists(filepath):
-            FileManager.create_number_file(filepath, 10)
-
-        with open(filepath, "r") as f:
-            original_lines = [line.strip() for line in f.readlines()]
-
-        new_val_3 = simpledialog.askinteger(
-            "输入新值", f"当前第3个数字: {original_lines[2]}\n请输入新的第3个数字:",
-            parent=self.root, minvalue=-999, maxvalue=999)
-        if new_val_3 is None:
-            return
-
-        new_val_6 = simpledialog.askinteger(
-            "输入新值", f"当前第6个数字: {original_lines[5]}\n请输入新的第6个数字:",
-            parent=self.root, minvalue=-999, maxvalue=999)
-        if new_val_6 is None:
-            return
-
-        old3, new3, tell3 = FileManager.modify_numbers_by_seek(filepath, 2, new_val_3)
-        old6, new6, tell6 = FileManager.modify_numbers_by_seek(filepath, 5, new_val_6)
-
-        with open(filepath, "r") as f:
-            modified_lines = [line.strip() for line in f.readlines()]
-
-        result = (
-            "=" * 50 + "\n"
-            "  seek/tell 修改测试\n"
-            "=" * 50 + "\n\n"
-            f"文件路径: {filepath}\n\n"
-            f"修改前: {original_lines}\n\n"
-            f"第3个: {old3} -> {new3}  (tell={tell3})\n"
-            f"第6个: {old6} -> {new6}  (tell={tell6})\n\n"
-            f"修改后: {modified_lines}\n"
-        )
-
-        self._log("seek/tell 修改完成", "success")
-        self._show_result_window("seek/tell 修改测试", result)
 
     def _show_save_info(self):
         info = OSOperations.get_save_info()
@@ -1228,10 +1287,13 @@ class PetApp:
             "   AI 会根据宠物的实时状态（心情/饥饿/精力等）来回复\n"
             "2. 点击[喂食/玩耍/休息]按钮与宠物互动\n"
             "3. 菜单栏 > AI > AI 模型设置 可切换不同 AI 提供商\n"
-            "4. 菜单栏 > 视图 > 桌面宠物模式 可将宠物放到桌面上\n"
-            "5. 菜单栏 > 实验功能 可运行实验要求的各项测试\n"
-            "6. 菜单栏 > 文件 可保存/加载存档\n"
-            "7. 宠物状态会每分钟自动衰减，记得常来看它！\n\n"
+            "4. 点击 🎙 按钮进行语音输入（需配置 MiMo API Key）\n"
+            "   语音识别使用 MiMo mimo-v2.5-asr 模型\n"
+            "5. 顶部栏 > 朗读回复 开关可控制语音输出\n"
+            "   语音合成使用 MiMo mimo-v2.5-tts 模型\n"
+            "6. 菜单栏 > 视图 > 桌面宠物模式 可将宠物放到桌面上\n"
+            "7. 菜单栏 > 存档 可保存、加载、导出和查看存档目录\n"
+            "8. 宠物状态会每分钟自动衰减，记得常来看它！\n\n"
             "桌面宠物模式:\n"
             "  右键菜单可喂食/玩耍/休息/聊天\n"
             "  双击宠物返回完整模式\n"
@@ -1245,16 +1307,16 @@ class PetApp:
 
     def _show_about(self):
         messagebox.showinfo("关于",
-            "AI 萌宠伴侣 v3.0\n\n"
-            "融合 UI设计、文件操作、OS扩展操作\n\n"
+            "AI 萌宠伴侣 v3.1\n\n"
+            "桌面宠物、AI 对话、语音交互与存档管理\n\n"
             "技术栈:\n"
             "- Python + customtkinter 现代 UI\n"
             "- 多 AI 提供商支持:\n"
             "    Ollama (本地) / OpenAI 兼容 / Claude / Gemini\n"
             "    小米 MiMo (mimo-v2-flash/v2.5-pro/v2.5)\n"
+            "- MiMo 语音输入 (mimo-v2.5-asr) 与语音合成 (mimo-v2.5-tts)\n"
             "- 增强版程序化宠物渲染\n"
-            "- 文件读写 (文本/二进制/seek/tell)\n"
-            "- OS 文件系统操作\n\n"
+            "- 自动存档与桌面宠物迷你模式\n\n"
             "AI 能感知宠物实时状态，给出符合实情的回复\n\n"
             "MiMo API: https://token-plan-cn.xiaomimimo.com"
         )
